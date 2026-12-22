@@ -22,7 +22,8 @@ public final class TouchpadTileService extends TileService {
             TileService.requestListeningState(
                     context.getApplicationContext(),
                     new ComponentName(context.getApplicationContext(), TouchpadTileService.class));
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Diag.error("Tile", "requestListeningState failed", t);
         }
     }
 
@@ -48,16 +49,16 @@ public final class TouchpadTileService extends TileService {
         if (tile == null) {
             return;
         }
-        boolean serviceRunning = TouchpadAccessibilityService.isServiceRunning();
-        boolean active = serviceRunning && TouchpadAccessibilityService.isTouchpadCurrentlyActive();
+        TouchpadSessionState.TileState state =
+                TouchpadAccessibilityService.getQuickSettingsTileState();
 
         tile.setLabel(getString(R.string.tile_label));
-        if (!serviceRunning) {
+        if (state == TouchpadSessionState.TileState.SETUP) {
             tile.setState(Tile.STATE_INACTIVE);
             if (Build.VERSION.SDK_INT >= 29) {
                 tile.setSubtitle(getString(R.string.tile_subtitle_setup));
             }
-        } else if (active) {
+        } else if (state == TouchpadSessionState.TileState.ACTIVE) {
             tile.setState(Tile.STATE_ACTIVE);
             if (Build.VERSION.SDK_INT >= 29) {
                 tile.setSubtitle(getString(R.string.tile_subtitle_active));

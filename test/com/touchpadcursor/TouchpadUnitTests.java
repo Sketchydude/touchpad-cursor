@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Pure-Java unit test suite covering v3.4.0 (Protocol V4 Evdev Real-Time):
+ * Pure-Java unit test suite covering Touchpad Cursor Protocol V5:
  * - ZERO click latency (0 ms): single tap & fast double-click fire immediately on lift
  * - Default double-tap-and-hold drag (160 ms on 2nd tap -> kernel evdev live drag)
  * - Optional single-hold drag (300 ms -> kernel evdev live drag)
@@ -17,7 +17,9 @@ import java.util.List;
  *   struct input_event decoding, MT Protocol B slot lifecycle, BTN_TOUCH release, and all 4
  *   Surface.ROTATION_* delta transforms
  * - Zero cursor jump on touch, 4-panel split-hole geometry, scroll speed regulator,
- *   2-finger right-click, 3-finger deactivate, and self-injection loop guard
+ *   2-finger right-click, 3-finger deactivate, self-injection loop guard,
+ *   LandscapeAutoController, BridgeAuthUtil (mutual HMAC-SHA256 + bounded framing),
+ *   Diag in-memory ring buffer, and TouchpadSessionState transitions
  */
 public final class TouchpadUnitTests {
 
@@ -233,6 +235,8 @@ public final class TouchpadUnitTests {
         testBridgeAuthUtilTokenGenerationAndValidation();
         testBridgeAuthMutualHmacChallengeResponse();
         testBridgeAuthBoundedLineReaderPreventsOomDos();
+        testDiagRingBufferCapAndVerboseGating();
+        testTouchpadSessionStateLifecycleKeyboardNotificationAndTile();
 
         System.out.println("ALL " + passed + " TESTS PASSED.");
     }
@@ -534,7 +538,7 @@ public final class TouchpadUnitTests {
         e.onTouchEvent(GestureEngine.ACTION_DOWN, 0, 200, new int[]{0}, new float[]{300f}, new float[]{1500f}, 1);
         s.advanceTo(360);
         assertTrue(l.dragging, "drag cross visual shown");
-        assertEq(1, l.dragRequiresBridgeCount, "informs user live drag needs V4 bridge");
+        assertEq(1, l.dragRequiresBridgeCount, "informs user live drag needs V5 bridge");
         pass("testDragWithoutBridgeNotifiesUser");
     }
 
@@ -1064,6 +1068,119 @@ public final class TouchpadUnitTests {
             throw new AssertionError("Unexpected IOException: " + e);
         }
         pass("testBridgeAuthBoundedLineReaderPreventsOomDos");
+    }
+
+    private static void testDiagRingBufferCapAndVerboseGating() {
+        Diag.clear();
+        Diag.setVerbose(false);
+        assertEq(0, Diag.size(), "starts empty");
+
+        // Verbose events ignored when verbose is off
+        Diag.verbose("Test", "should-not-appear");
+        assertEq(0, Diag.size(), "verbose skipped by default");
+
+        // Errors & normal logs always recorded
+        Diag.log("Service", "connected");
+        Diag.error("Overlay", "addView failed", new IllegalStateException("window token invalid"));
+        assertEq(2, Diag.size(), "log + error recorded");
+        String dump = Diag.dump();
+        assertTrue(dump.contains("I/Service: connected"), "info entry present");
+        assertTrue(dump.contains("E/Overlay: addView failed [IllegalStateException: window token invalid]"),
+                "error entry includes exception class & message");
+
+        // Verbose opt-in works
+        Diag.setVerbose(true);
+        Diag.verbose("BridgeClient", "malformed event");
+        assertEq(3, Diag.size(), "verbose recorded when enabled");
+        assertTrue(Diag.dump().contains("V/BridgeClient: malformed event"), "verbose entry present");
+        Diag.setVerbose(false);
+
+        // Ring buffer caps strictly at Diag.MAX_ENTRIES (200) keeping newest entries
+        Diag.clear();
+        for (int i = 0; i < Diag.MAX_ENTRIES + 35; i++) {
+            Diag.log("Ring", "entry-" + i);
+        }
+        assertEq(Diag.MAX_ENTRIES, Diag.size(), "ring buffer capped at 200");
+        String full = Diag.dump();
+        assertTrue(!full.contains("entry-0\n"), "oldest entries evicted");
+        assertTrue(full.contains("entry-35"), "first retained entry present");
+        assertTrue(full.contains("entry-" + (Diag.MAX_ENTRIES + 34)), "newest entry present");
+        String tail = Diag.dumpTail(3);
+        assertEq(3, tail.split("\n").length, "dumpTail returns exact requested line count");
+        Diag.clear();
+        pass("testDiagRingBufferCapAndVerboseGating");
+    }
+
+    private static void testTouchpadSessionStateLifecycleKeyboardNotificationAndTile() {
+        TouchpadSessionState st = new TouchpadSessionState();
+
+        // Before service connects
+        assertTrue(!st.isServiceConnected(), "initially disconnected");
+        assertTrue(st.isOverlayHidden(), "overlay hidden before connect");
+        assertTrue(st.getNotificationState() == TouchpadSessionState.NotificationState.HIDDEN,
+                "notification hidden before connect");
+        assertTrue(st.getTileState() == TouchpadSessionState.TileState.SETUP,
+                "tile shows SETUP before connect");
+
+        // Connect with touchpad disabled
+        st.onServiceConnected(false, true);
+        assertTrue(st.isServiceConnected(), "service connected");
+        assertTrue(st.isOverlayHidden(), "overlay hidden while disabled");
+        assertTrue(st.getTileState() == TouchpadSessionState.TileState.INACTIVE,
+                "tile INACTIVE while disabled");
+        assertTrue(st.computeNextStateForQuickSettingsToggle(), "QS tap enables when disabled");
+
+        // Enable touchpad
+        st.setTouchpadActive(true);
+        assertTrue(!st.isOverlayHidden(), "overlay visible when enabled");
+        assertTrue(st.isPadReady(true), "pad ready when attached & active");
+        assertTrue(!st.isPadReady(false), "pad not ready when detached");
+        assertTrue(st.getNotificationState() == TouchpadSessionState.NotificationState.ACTIVE,
+                "notification ACTIVE");
+        assertTrue(st.getTileState() == TouchpadSessionState.TileState.ACTIVE,
+                "tile ACTIVE");
+        assertTrue(!st.computeNextStateForQuickSettingsToggle(), "QS tap disables when active");
+
+        // Keyboard opens -> pauses overlay & notification
+        assertTrue(st.onKeyboardVisibilityObserved(true), "IME open transitions state");
+        assertTrue(!st.onKeyboardVisibilityObserved(true), "duplicate IME open is no-op");
+        assertTrue(st.isOverlayHidden(), "overlay hidden during keyboard pause");
+        assertTrue(st.getNotificationState() == TouchpadSessionState.NotificationState.PAUSED_KEYBOARD,
+                "notification PAUSED_KEYBOARD");
+
+        // Disabling "pause with keyboard" pref while IME is open clears pause immediately
+        assertTrue(st.onPauseOnKeyboardPrefChanged(false), "disabling pref clears keyboard pause");
+        assertTrue(!st.isOverlayHidden(), "overlay restored after disabling keyboard pause pref");
+        assertTrue(!st.onKeyboardVisibilityObserved(true), "IME open ignored when pref is OFF");
+        st.onPauseOnKeyboardPrefChanged(true);
+
+        // User pauses from notification -> PAUSED_USER, tile becomes INACTIVE, QS tap re-enables
+        assertTrue(!st.togglePauseFromNotification(), "pausing active touchpad does not flip pref");
+        assertTrue(st.isPausedByUser(), "pausedByUser set");
+        assertTrue(st.isOverlayHidden(), "overlay hidden while paused by user");
+        assertTrue(st.getNotificationState() == TouchpadSessionState.NotificationState.PAUSED_USER,
+                "notification PAUSED_USER");
+        assertTrue(st.getTileState() == TouchpadSessionState.TileState.INACTIVE,
+                "tile INACTIVE while paused by user");
+        assertTrue(st.computeNextStateForQuickSettingsToggle(),
+                "QS tap resumes/re-enables when paused by user");
+
+        // Resume from notification
+        assertTrue(!st.togglePauseFromNotification(), "resuming from user pause");
+        assertTrue(!st.isPausedByUser() && !st.isOverlayHidden(), "active again after resume");
+
+        // Bridge mode transition
+        assertTrue(st.onEvdevConnectedChanged(true), "bridge switches to MOUSE_BRIDGE");
+        assertTrue(st.getInjectionMode() == InjectionMode.MOUSE_BRIDGE, "mode is MOUSE_BRIDGE");
+        assertTrue(st.onEvdevConnectedChanged(false), "bridge falls back to SPLIT_HOLE");
+        assertTrue(st.getInjectionMode() == InjectionMode.SPLIT_HOLE, "mode is SPLIT_HOLE");
+
+        // Disconnect resets cleanly
+        st.onServiceDisconnected();
+        assertTrue(st.isOverlayHidden(), "hidden on disconnect");
+        assertTrue(st.getTileState() == TouchpadSessionState.TileState.SETUP,
+                "tile returns to SETUP on disconnect");
+        pass("testTouchpadSessionStateLifecycleKeyboardNotificationAndTile");
     }
 
     private static boolean feedRaw(EvdevTouchTracker tracker, int recSize, int type, int code, int value) {

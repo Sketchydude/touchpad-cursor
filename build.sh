@@ -2,14 +2,17 @@
 set -euo pipefail
 
 # Reproducible build script for Touchpad Cursor (no Gradle, zero third-party deps)
+# Single source of truth for version: version.properties (MAJOR.MINOR.PATCH + VERSION_CODE).
+# AndroidManifest.xml intentionally omits android:versionCode / android:versionName so
+# aapt2 link injects them via --version-code / --version-name without mutating tracked files.
 # Usage:
 #   ./build.sh                 # Build current version from version.properties
 #   ./build.sh --bump-patch    # Increment PATCH and VERSION_CODE, then build
 #   ./build.sh --bump-minor    # Increment MINOR, reset PATCH, increment VERSION_CODE, then build
 #   ./build.sh --bump-major    # Increment MAJOR, reset MINOR/PATCH, increment VERSION_CODE, then build
 #
-# Pipeline: aapt2 compile -> aapt2 link -> javac --release 11 -> d8 --min-api 26 ->
-#           inject classes.dex -> zipalign -f 4 -> apksigner sign
+# Pipeline: aapt2 compile -> aapt2 link -> javac --release 11 -Xlint:all -Werror ->
+#           d8 --min-api 26 -> inject classes.dex -> zipalign -f 4 -> apksigner sign
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION_FILE="${ROOT_DIR}/version.properties"
@@ -63,11 +66,8 @@ VERSION_CODE=${VERSION_CODE}
 EOF
 fi
 
-# Keep AndroidManifest.xml synchronized with version.properties
-sed -i -E \
-    -e "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"${VERSION_CODE}\"/" \
-    -e "s/android:versionName=\"[^\"]+\"/android:versionName=\"${VERSION_NAME}\"/" \
-    "${MANIFEST_FILE}"
+# Version code & name are injected at link time by `aapt2 link --version-code/--version-name`
+# from version.properties (single source of truth; tracked AndroidManifest.xml is never rewritten).
 
 if [[ -n "${ANDROID_HOME:-}" ]]; then
     ANDROID_SDK="${ANDROID_HOME}"
@@ -169,6 +169,7 @@ done < <(find "${ROOT_DIR}/src" "${BUILD_DIR}/gen" -name "*.java" -print0)
 javac \
     --release 11 \
     -Xlint:all \
+    -Werror \
     -encoding UTF-8 \
     -classpath "${ANDROID_JAR}" \
     -d "${BUILD_DIR}/obj" \

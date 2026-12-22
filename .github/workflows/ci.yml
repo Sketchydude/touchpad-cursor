@@ -35,7 +35,7 @@ jobs:
             yes | "${SDKMANAGER}" "build-tools;34.0.0" >/dev/null
           fi
 
-      - name: Run pure-Java unit tests (-Xlint:all)
+      - name: Run pure-Java unit & daemon loopback integration tests (-Xlint:all -Werror)
         run: |
           ANDROID_JAR="${ANDROID_HOME}/platforms/android-34/android.jar"
           mkdir -p build/test-classes
@@ -43,15 +43,25 @@ jobs:
             src/com/touchpadcursor/GeometryState.java \
             src/com/touchpadcursor/TouchpadPrefs.java \
             src/com/touchpadcursor/InjectionMode.java \
+            src/com/touchpadcursor/Diag.java \
+            src/com/touchpadcursor/TouchpadSessionState.java \
             src/com/touchpadcursor/GestureEngine.java \
             src/com/touchpadcursor/EvdevTouchTracker.java \
             src/com/touchpadcursor/LandscapeAutoController.java \
             src/com/touchpadcursor/BridgeAuthUtil.java \
-            test/com/touchpadcursor/TouchpadUnitTests.java
+            src/com/touchpadcursor/MouseBridgeDaemon.java \
+            test/com/touchpadcursor/TouchpadUnitTests.java \
+            test/com/touchpadcursor/MouseBridgeDaemonTests.java
           java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.TouchpadUnitTests
+          java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.MouseBridgeDaemonTests
 
-      - name: Build and verify APK (no Gradle)
+      - name: Build and verify APK (no Gradle, -Werror, clean working tree)
         run: |
           chmod +x build.sh start-bridge.sh
           KEYSTORE_FILE="/tmp/ci-ephemeral.jks" KEY_ALIAS="ci" KEY_PASS="ci-ephemeral-key-pass" ./build.sh
           rm -f /tmp/ci-ephemeral.jks
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "ERROR: build.sh dirtied tracked files:" >&2
+            git status --short >&2
+            exit 1
+          fi

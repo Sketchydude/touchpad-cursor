@@ -89,6 +89,7 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
             lastHoleUpdateUptimeMs = SystemClock.uptimeMillis();
             return true;
         } catch (Throwable t) {
+            Diag.error("Overlay", "panel addView failed", t);
             detach();
             return false;
         }
@@ -102,6 +103,7 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
                 try {
                     windowManager.removeViewImmediate(panels[i]);
                 } catch (Throwable ignored) {
+                    // Cleanup path: panel may already be detached by WindowManager during teardown.
                 }
                 panels[i] = null;
             }
@@ -420,7 +422,8 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
             }
             try {
                 windowManager.updateViewLayout(v, lp);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                Diag.error("Overlay", "panel updateViewLayout failed (panel=" + i + ")", t);
             }
         }
     }

@@ -58,7 +58,9 @@ public final class SettingsActivity extends Activity
     private TextView tvEngineBadge;
     private TextView tvInjectionModeNote;
     private TextView tvToggleDiag;
+    private View containerDiagDetails;
     private TextView tvBridgeDiag;
+    private Button btnCopyDiagLog;
     private View containerBridgeActions;
     private Button btnCopyAdbCmd;
     private Button btnReconnectBridge;
@@ -110,7 +112,8 @@ public final class SettingsActivity extends Activity
             PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
             long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
             tvVersionBadge.setText("v" + info.versionName + " • b" + code);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Diag.error("Settings", "getPackageInfo failed", t);
         }
     }
 
@@ -153,7 +156,9 @@ public final class SettingsActivity extends Activity
         tvEngineBadge = findViewById(R.id.tv_engine_badge);
         tvInjectionModeNote = findViewById(R.id.tv_injection_mode_note);
         tvToggleDiag = findViewById(R.id.tv_toggle_diag);
+        containerDiagDetails = findViewById(R.id.container_diag_details);
         tvBridgeDiag = findViewById(R.id.tv_bridge_diag);
+        btnCopyDiagLog = findViewById(R.id.btn_copy_diag_log);
         containerBridgeActions = findViewById(R.id.container_bridge_actions);
         btnCopyAdbCmd = findViewById(R.id.btn_copy_adb_cmd);
         btnReconnectBridge = findViewById(R.id.btn_reconnect_bridge);
@@ -204,6 +209,22 @@ public final class SettingsActivity extends Activity
             public void onClick(View v) {
                 diagExpanded = !diagExpanded;
                 updateDiagVisibility();
+            }
+        });
+
+        btnCopyDiagLog.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText(
+                            "Touchpad Cursor Diagnostics",
+                            TouchpadAccessibilityService.getFullDiagnosticReport()));
+                    Toast.makeText(
+                            SettingsActivity.this,
+                            R.string.toast_diag_log_copied,
+                            Toast.LENGTH_SHORT).show();
+                }
             }
         });
 
@@ -522,8 +543,8 @@ public final class SettingsActivity extends Activity
     }
 
     private void updateDiagVisibility() {
-        if (tvBridgeDiag != null) {
-            tvBridgeDiag.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
+        if (containerDiagDetails != null) {
+            containerDiagDetails.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
         }
         if (tvToggleDiag != null) {
             tvToggleDiag.setText(diagExpanded ? R.string.diag_hide : R.string.diag_show);
@@ -556,7 +577,9 @@ public final class SettingsActivity extends Activity
 
         MouseBridgeClient.Status bridgeStatus = TouchpadAccessibilityService.getBridgeStatus();
         if (tvBridgeDiag != null) {
-            tvBridgeDiag.setText(TouchpadAccessibilityService.getDiagnosticSummary());
+            String summary = TouchpadAccessibilityService.getDiagnosticSummary();
+            String tail = Diag.dumpTail(10);
+            tvBridgeDiag.setText(tail.isEmpty() ? summary : (summary + "\n\n" + tail));
         }
         updateDiagVisibility();
 

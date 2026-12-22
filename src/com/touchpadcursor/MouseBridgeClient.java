@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   EC                           - cancel active evdev drag/scroll session
  *
  * Inbound async events from daemon:
- *   P <x> <y> - live cursor position update during evdev drag (moves 4-way cross at 120 FPS)
+ *   P <x> <y> - live cursor position update during evdev drag (moves 4-way cross in real time)
  *   E <x> <y> - evdev drag finished at (x, y) (restores arrow cursor)
  *   SE        - evdev scroll finished
  */
@@ -203,6 +203,8 @@ public final class MouseBridgeClient {
         }
         this.status = next;
         this.statusDetail = safeDetail;
+        Diag.log("BridgeClient", "status=" + next.name()
+                + (safeDetail.isEmpty() ? "" : " (" + safeDetail + ")"));
         if (callback != null) {
             mainHandler.post(new Runnable() {
                 @Override
@@ -241,7 +243,8 @@ public final class MouseBridgeClient {
                             callback.onRemoteCursorMoved(x, y);
                         }
                     });
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    Diag.verbose("BridgeClient", "malformed P event: " + t.getClass().getSimpleName());
                 }
             }
             return;
@@ -261,7 +264,8 @@ public final class MouseBridgeClient {
                             callback.onRemoteDragEnded(x, y);
                         }
                     });
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    Diag.verbose("BridgeClient", "malformed E event: " + t.getClass().getSimpleName());
                 }
             }
         }
@@ -274,6 +278,7 @@ public final class MouseBridgeClient {
             try {
                 s.close();
             } catch (Throwable ignored) {
+                // Cleanup path: socket may already be closed or reset by peer.
             }
         }
     }
@@ -415,7 +420,10 @@ public final class MouseBridgeClient {
                                     in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES)) != null) {
                                 handleIncomingLine(line.trim());
                             }
-                        } catch (Throwable ignored) {
+                        } catch (Throwable t) {
+                            if (!stopped) {
+                                Diag.error("BridgeClient", "reader stream closed", t);
+                            }
                         } finally {
                             if (!stopped) {
                                 closeSocketQuietly();
@@ -433,7 +441,10 @@ public final class MouseBridgeClient {
                     out.write('\n');
                     out.flush();
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                if (!stopped) {
+                    Diag.error("BridgeClient", "worker connection error", t);
+                }
                 if (!stopped
                         && status != Status.SECURITY_BLOCKED
                         && status != Status.OUTDATED_DAEMON

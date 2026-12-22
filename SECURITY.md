@@ -30,9 +30,24 @@ Touchpad Cursor is designed with strict least privilege and defense-in-depth:
    - Per-gesture coordinate logging is disabled by default (`--verbose` opt-in only).
 
 4. **Accessibility & Data Protection**
-   - `canRetrieveWindowContent="true"` and `flagRetrieveInteractiveWindows` are used solely for `getWindows()` keyboard detection (`TYPE_INPUT_METHOD`) and fallback scrolling (`LiveScrollHelper`). No screen text, credentials, or user content are ever read or stored.
    - `android:allowBackup="false"`, `android:fullBackupContent="false"`, and `res/xml/data_extraction_rules.xml` exclude app `SharedPreferences` (including the session token) from both cloud backups and device-to-device transfers.
    - `TouchpadActionReceiver` is `android:exported="false"`, and notification `PendingIntent`s use `FLAG_IMMUTABLE`.
+
+## Accessibility Permission Rationale
+
+`res/xml/accessibility_service_config.xml` declares both `android:accessibilityFlags="flagRetrieveInteractiveWindows"` and `android:canRetrieveWindowContent="true"`.
+
+**Why `canRetrieveWindowContent="true"` cannot simply be set to `false`:**
+- On Android API 26+, `AccessibilityService.getWindows()` requires **both** `flagRetrieveInteractiveWindows` and `canRetrieveWindowContent="true"` — setting `canRetrieveWindowContent="false"` causes `getWindows()` to return an empty list and breaks automatic keyboard pause.
+- There are **only two** `getWindows()` call sites in the entire codebase:
+  1. `src/com/touchpadcursor/TouchpadAccessibilityService.java` (`checkKeyboardVisibility()`): iterates windows **solely** to check `w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD` and non-empty `getBoundsInScreen(...)` so the touchpad auto-pauses while the soft keyboard is visible. It never accesses `getRoot()` or any `AccessibilityNodeInfo`.
+  2. `src/com/touchpadcursor/LiveScrollHelper.java` (`performLiveScroll()`): used **only** when the user selects the no-ADB fallback "Stepwise live" scroll mode; traverses `targetWindow.getRoot()` **solely** for `isVisibleToUser()`, `getBoundsInScreen()`, `isScrollable()`, `getActionList()`, and `performAction(ACTION_SCROLL_*)`.
+- **Node text, content descriptions, view IDs, passwords, and personal content are NEVER read, logged, or stored.** Any auditor can verify this with one grep:
+  ```bash
+  grep -rnE "getText|getContentDescription|getViewIdResourceName|getHintText|getStateDescription|getPaneTitle" src/
+  # Expected output: empty (0 matches)
+  ```
+- **User trade-off:** Users who prefer not to rely on keyboard window detection can disable **Pause with keyboard** in Settings (or choose not to enable the accessibility service).
 
 ## Reporting a Vulnerability
 

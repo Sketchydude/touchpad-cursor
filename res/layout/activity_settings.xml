@@ -299,17 +299,40 @@
                 android:textColor="@color/text_tertiary"
                 android:textSize="12sp" />
 
-            <TextView
-                android:id="@+id/tv_bridge_diag"
+            <LinearLayout
+                android:id="@+id/container_diag_details"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:background="@drawable/bg_diag_box"
-                android:fontFamily="monospace"
-                android:padding="10dp"
-                android:textColor="@color/text_secondary"
-                android:textSize="11sp"
-                android:visibility="gone" />
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tv_bridge_diag"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_diag_box"
+                    android:fontFamily="monospace"
+                    android:padding="10dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btn_copy_diag_log"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/btn_secondary_pill"
+                    android:fontFamily="sans-serif-medium"
+                    android:minWidth="0dp"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:stateListAnimator="@null"
+                    android:text="@string/btn_copy_diag_log"
+                    android:textAllCaps="false"
+                    android:textColor="@color/btn_secondary_text"
+                    android:textSize="12sp" />
+            </LinearLayout>
 
             <LinearLayout
                 android:id="@+id/container_bridge_actions"

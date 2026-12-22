@@ -23,10 +23,10 @@ import android.widget.Toast;
 import java.util.List;
 
 /**
- * Core AccessibilityService for Touchpad Cursor v3.0.0:
+ * Core AccessibilityService for Touchpad Cursor (Protocol V5):
  * - SplitTouchpadOverlay (4 public TYPE_ACCESSIBILITY_OVERLAY panels around a real physical hole)
- * - MouseBridgeClient connecting to local MouseBridgeDaemon (127.0.0.1:41973) for true
- *   simultaneous 60/120 FPS SOURCE_MOUSE dragging and smooth continuous wheel scrolling
+ * - MouseBridgeClient connecting to local MouseBridgeDaemon (127.0.0.1:41973) with mutual
+ *   HMAC-SHA256 auth for simultaneous live dragging and continuous pixel-exact scrolling
  * - Seamless fallback to AccessibilityService dispatchGesture when daemon is not running
  * - Keyboard pause via getWindows() (TYPE_INPUT_METHOD)
  * - Landscape auto-activation with 220 ms orientation re-evaluation and manual override precedence
@@ -63,11 +63,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     private WindowManager.LayoutParams cursorParams;
     private boolean overlaysAttached = false;
 
-    private boolean serviceConnected = false;
-    private boolean touchpadEnabled = false;
-    private boolean pausedByUser = false;
-    private boolean pausedByKeyboard = false;
-
+    private final TouchpadSessionState sessionState = new TouchpadSessionState();
     private final LandscapeAutoController landscapeController = new LandscapeAutoController();
     private boolean updatingPrefsInternally = false;
 
@@ -89,7 +85,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
         @Override
         public void onDisplayChanged(int displayId) {
-            if (!serviceConnected) {
+            if (!sessionState.isServiceConnected()) {
                 return;
             }
             refreshDisplayMetricsAndLayouts();
@@ -106,26 +102,34 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
     public static boolean isServiceRunning() {
         TouchpadAccessibilityService s = instance;
-        return s != null && s.serviceConnected;
+        return s != null && s.sessionState.isServiceConnected();
     }
 
     public static boolean isTouchpadCurrentlyActive() {
         TouchpadAccessibilityService s = instance;
-        return s != null && s.serviceConnected && s.touchpadEnabled && !s.pausedByUser;
+        return s != null && s.sessionState.isTouchpadCurrentlyActive();
+    }
+
+    public static TouchpadSessionState.TileState getQuickSettingsTileState() {
+        TouchpadAccessibilityService s = instance;
+        if (s == null) {
+            return TouchpadSessionState.TileState.SETUP;
+        }
+        return s.sessionState.getTileState();
     }
 
     public static void toggleFromQuickSettings() {
         final TouchpadAccessibilityService s = instance;
-        if (s == null || !s.serviceConnected) {
+        if (s == null || !s.sessionState.isServiceConnected()) {
             return;
         }
         s.mainHandler.post(new Runnable() {
             @Override
             public void run() {
-                if (!s.serviceConnected) {
+                if (!s.sessionState.isServiceConnected()) {
                     return;
                 }
-                boolean nextEnable = !s.touchpadEnabled || s.pausedByUser;
+                boolean nextEnable = s.sessionState.computeNextStateForQuickSettingsToggle();
                 s.landscapeController.onManualToggle(nextEnable);
                 s.setTouchpadActiveInternal(nextEnable, true);
             }
@@ -168,6 +172,16 @@ public final class TouchpadAccessibilityService extends AccessibilityService
                 + " • C=" + clicks + " D=" + drags + " S=" + scrolls;
     }
 
+    /** Returns a self-contained, privacy-safe diagnostic report (summary + local ring buffer). */
+    public static String getFullDiagnosticReport() {
+        String summary = getDiagnosticSummary();
+        String trail = Diag.dump();
+        if (trail.isEmpty()) {
+            return summary;
+        }
+        return summary + "\n---\n" + trail;
+    }
+
     public static void setStatusListener(StatusListener listener) {
         statusListener = listener;
     }
@@ -176,9 +190,10 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
-        serviceConnected = true;
 
         prefs = new TouchpadPrefs(this);
+        sessionState.onServiceConnected(prefs.isEnabled(), prefs.isPauseOnKeyboard());
+        Diag.log("Service", "connected (enabled=" + sessionState.isTouchpadEnabled() + ")");
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         notificationHelper = new TouchpadNotificationHelper(this);
@@ -217,11 +232,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         // Probe local MouseBridgeDaemon automatically on startup
         bridgeClient.startOrReconnect();
 
-        touchpadEnabled = prefs.isEnabled();
-        pausedByUser = false;
-        pausedByKeyboard = false;
-
-        if (touchpadEnabled) {
+        if (sessionState.isTouchpadEnabled()) {
             attachOverlaysIfNeeded();
             checkKeyboardVisibility();
             updateOverlayVisibilityAndFlags();
@@ -235,16 +246,17 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (!serviceConnected || !touchpadEnabled || pausedByUser) {
+        if (!sessionState.isTouchpadCurrentlyActive()) {
             return;
         }
-        if (prefs.isPauseOnKeyboard()) {
+        if (sessionState.isPauseOnKeyboardPref()) {
             checkKeyboardVisibility();
         }
     }
 
     @Override
     public void onInterrupt() {
+        Diag.log("Service", "onInterrupt");
         if (gestureEngine != null) {
             gestureEngine.reset();
         }
@@ -256,7 +268,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        if (!serviceConnected) {
+        if (!sessionState.isServiceConnected()) {
             return;
         }
         scheduleOrientationReeval();
@@ -275,7 +287,11 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     }
 
     private void cleanup() {
-        serviceConnected = false;
+        boolean wasConnected = sessionState.isServiceConnected();
+        sessionState.onServiceDisconnected();
+        if (wasConnected) {
+            Diag.log("Service", "disconnected");
+        }
         mainHandler.removeCallbacksAndMessages(null);
         if (prefs != null) {
             prefs.raw().unregisterOnSharedPreferenceChangeListener(this);
@@ -284,6 +300,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             try {
                 displayManager.unregisterDisplayListener(displayListener);
             } catch (Throwable ignored) {
+                // Cleanup path: listener may already be unregistered during teardown.
             }
         }
         if (gestureEngine != null) {
@@ -309,10 +326,11 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
     @Override
     public void onBridgeStatusChanged(MouseBridgeClient.Status status, String detail) {
-        if (!serviceConnected) {
+        if (!sessionState.isServiceConnected()) {
             return;
         }
         boolean evdevConnected = (status == MouseBridgeClient.Status.CONNECTED);
+        sessionState.onEvdevConnectedChanged(evdevConnected);
         if (!evdevConnected && gestureEngine != null && gestureEngine.isRemoteSessionActive()) {
             gestureEngine.reset();
         }
@@ -320,7 +338,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             gestureInjector.updateBridgeStatus(status);
         }
         if (prefs != null) {
-            prefs.setCachedInjectionMode(evdevConnected ? InjectionMode.MOUSE_BRIDGE : InjectionMode.SPLIT_HOLE);
+            prefs.setCachedInjectionMode(sessionState.getInjectionMode());
         }
         updateNotification();
         notifyStatusListener();
@@ -328,21 +346,21 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
     @Override
     public void onRemoteCursorMoved(float x, float y) {
-        if (serviceConnected && gestureEngine != null) {
+        if (sessionState.isServiceConnected() && gestureEngine != null) {
             gestureEngine.onRemoteCursorMoved(x, y);
         }
     }
 
     @Override
     public void onRemoteDragEnded(float x, float y) {
-        if (serviceConnected && gestureEngine != null) {
+        if (sessionState.isServiceConnected() && gestureEngine != null) {
             gestureEngine.onRemoteDragEnded(x, y);
         }
     }
 
     @Override
     public void onRemoteScrollEnded() {
-        if (serviceConnected && gestureEngine != null) {
+        if (sessionState.isServiceConnected() && gestureEngine != null) {
             gestureEngine.onRemoteScrollEnded();
         }
     }
@@ -351,7 +369,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
     @Override
     public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, String key) {
-        if (!serviceConnected || updatingPrefsInternally || key == null) {
+        if (!sessionState.isServiceConnected() || updatingPrefsInternally || key == null) {
             return;
         }
 
@@ -367,13 +385,11 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         } else if (TouchpadPrefs.KEY_AUTO_LANDSCAPE.equals(key)) {
             landscapeController.onAutoLandscapePrefChanged(prefs.isAutoLandscape());
         } else if (TouchpadPrefs.KEY_PAUSE_ON_KEYBOARD.equals(key)) {
-            if (!prefs.isPauseOnKeyboard()) {
-                if (pausedByKeyboard) {
-                    pausedByKeyboard = false;
-                    updateOverlayVisibilityAndFlags();
-                    updateNotification();
-                }
-            } else if (touchpadEnabled && !pausedByUser) {
+            boolean enabled = prefs.isPauseOnKeyboard();
+            if (sessionState.onPauseOnKeyboardPrefChanged(enabled)) {
+                updateOverlayVisibilityAndFlags();
+                updateNotification();
+            } else if (enabled && sessionState.isTouchpadCurrentlyActive()) {
                 checkKeyboardVisibility();
             }
         }
@@ -415,9 +431,8 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     }
 
     private void setTouchpadActiveInternal(boolean enable, boolean syncPref) {
-        touchpadEnabled = enable;
-        pausedByUser = false;
-        pausedByKeyboard = false;
+        sessionState.setTouchpadActive(enable);
+        Diag.log("Service", "touchpad=" + enable);
 
         if (syncPref && prefs != null && prefs.isEnabled() != enable) {
             updatingPrefsInternally = true;
@@ -434,7 +449,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             }
             attachOverlaysIfNeeded();
             refreshDisplayMetricsAndLayouts();
-            if (prefs.isPauseOnKeyboard()) {
+            if (sessionState.isPauseOnKeyboardPref()) {
                 checkKeyboardVisibility();
             }
             updateOverlayVisibilityAndFlags();
@@ -455,19 +470,18 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     }
 
     public void onNotificationTogglePause() {
-        if (!serviceConnected) {
+        if (!sessionState.isServiceConnected()) {
             return;
         }
-        if (!touchpadEnabled) {
+        if (sessionState.togglePauseFromNotification()) {
             landscapeController.onManualToggle(true);
             setTouchpadActiveInternal(true, true);
             return;
         }
-        pausedByUser = !pausedByUser;
-        if (pausedByUser) {
+        if (sessionState.isPausedByUser()) {
             gestureEngine.reset();
             gestureInjector.restoreEmergencyUntouchable();
-        } else if (prefs.isPauseOnKeyboard()) {
+        } else if (sessionState.isPauseOnKeyboardPref()) {
             checkKeyboardVisibility();
         }
         updateOverlayVisibilityAndFlags();
@@ -482,7 +496,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     }
 
     public void onNotificationExit() {
-        if (!serviceConnected) {
+        if (!sessionState.isServiceConnected()) {
             return;
         }
         landscapeController.onManualToggle(false);
@@ -497,7 +511,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     }
 
     private void handleOrientationAndGeometryReeval() {
-        if (!serviceConnected) {
+        if (!sessionState.isServiceConnected()) {
             return;
         }
         refreshDisplayMetricsAndLayouts();
@@ -505,7 +519,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         int currentOrientation = toControllerOrientation(computeCurrentOrientation());
         boolean autoLandscape = prefs != null && prefs.isAutoLandscape();
         LandscapeAutoController.Decision decision = landscapeController.onOrientationEvaluated(
-                currentOrientation, autoLandscape, touchpadEnabled);
+                currentOrientation, autoLandscape, sessionState.isTouchpadEnabled());
         if (decision == LandscapeAutoController.Decision.ENABLE) {
             setTouchpadActiveInternal(true, true);
         } else if (decision == LandscapeAutoController.Decision.DISABLE) {
@@ -561,7 +575,8 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             cursorParams.height = geometry.getScreenHeight();
             try {
                 windowManager.updateViewLayout(cursorView, cursorParams);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                Diag.error("Service", "cursor updateViewLayout failed", t);
             }
             cursorView.setCursorPosition(geometry.getCursorScreenX(), geometry.getCursorScreenY());
         }
@@ -618,6 +633,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             gestureInjector.updateBridgeStatus(
                     bridgeClient != null ? bridgeClient.getStatus() : MouseBridgeClient.Status.DISCONNECTED);
         } catch (Throwable t) {
+            Diag.error("Service", "cursor addView failed", t);
             detachOverlays();
         }
     }
@@ -627,6 +643,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             try {
                 windowManager.removeViewImmediate(cursorView);
             } catch (Throwable ignored) {
+                // Cleanup path: view may already be detached by WindowManager during teardown.
             }
         }
         cursorView = null;
@@ -641,7 +658,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         if (!overlaysAttached || cursorView == null || splitOverlay == null) {
             return;
         }
-        boolean hidden = !touchpadEnabled || pausedByUser || pausedByKeyboard;
+        boolean hidden = sessionState.isOverlayHidden();
         cursorView.setVisibility(hidden ? View.GONE : View.VISIBLE);
         splitOverlay.setPausedOrHidden(hidden);
         if (!hidden && gestureEngine.getActivePointerCount() == 0) {
@@ -650,9 +667,13 @@ public final class TouchpadAccessibilityService extends AccessibilityService
     }
 
     // ---- Keyboard detection via getWindows() (TYPE_INPUT_METHOD only) ----
+    // Privacy rationale (see SECURITY.md): Android API 26+ requires canRetrieveWindowContent="true"
+    // alongside flagRetrieveInteractiveWindows for getWindows() to return interactive windows.
+    // This method ONLY inspects window type (TYPE_INPUT_METHOD) and non-empty screen bounds.
+    // DO NOT call getRoot() or read AccessibilityNodeInfo text/content/descriptions here.
 
     private void checkKeyboardVisibility() {
-        if (!prefs.isPauseOnKeyboard()) {
+        if (!sessionState.isPauseOnKeyboardPref()) {
             return;
         }
         boolean imeVisible = false;
@@ -671,12 +692,12 @@ public final class TouchpadAccessibilityService extends AccessibilityService
                     }
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Diag.error("Service", "getWindows failed during keyboard check", t);
         }
 
-        if (imeVisible != pausedByKeyboard) {
-            pausedByKeyboard = imeVisible;
-            if (pausedByKeyboard) {
+        if (sessionState.onKeyboardVisibilityObserved(imeVisible)) {
+            if (sessionState.isPausedByKeyboard()) {
                 gestureEngine.reset();
                 gestureInjector.restoreEmergencyUntouchable();
             }
@@ -690,12 +711,16 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         if (notificationHelper == null) {
             return;
         }
-        if (!touchpadEnabled) {
+        TouchpadSessionState.NotificationState notifState = sessionState.getNotificationState();
+        if (notifState == TouchpadSessionState.NotificationState.HIDDEN) {
             notificationHelper.cancel();
             return;
         }
         InjectionMode mode = gestureInjector != null ? gestureInjector.getMode() : InjectionMode.SPLIT_HOLE;
-        notificationHelper.showOrUpdate(pausedByUser, pausedByKeyboard, mode);
+        notificationHelper.showOrUpdate(
+                notifState == TouchpadSessionState.NotificationState.PAUSED_USER,
+                notifState == TouchpadSessionState.NotificationState.PAUSED_KEYBOARD,
+                mode);
     }
 
     private void notifyStatusListener() {
@@ -829,12 +854,9 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
     @Override
     public boolean isPadReady() {
-        return overlaysAttached
-                && splitOverlay != null
+        return splitOverlay != null
                 && splitOverlay.isAttached()
-                && touchpadEnabled
-                && !pausedByUser
-                && !pausedByKeyboard;
+                && sessionState.isPadReady(overlaysAttached);
     }
 
     @Override
@@ -850,7 +872,8 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         }
         try {
             return windowManager.getDefaultDisplay().getRotation();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Diag.error("Service", "getDisplayRotation failed", t);
             return 0;
         }
     }

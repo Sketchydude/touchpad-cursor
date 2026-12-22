@@ -34,17 +34,37 @@ import java.util.concurrent.atomic.AtomicInteger;
  *     setsid app_process -Djava.class.path="$APK" / com.touchpadcursor.MouseBridgeDaemon \
  *     </dev/null >/data/local/tmp/touchpad-bridge.log 2>&1 &'
  *
- * v3.6.0 (Protocol V5) — Authenticated Kernel Evdev-Tracked Live Drag & Live Scroll Engine:
+ * Protocol V5 — Mutually Authenticated Kernel Evdev-Tracked Live Drag & Live Scroll Engine:
  * - Security hardening: generates a fresh 256-bit cryptographically random session token on
  *   startup (never logged) and delivers it exclusively to com.touchpadcursor/.BridgeAuthReceiver
- *   via an explicit DUMP-permission-protected broadcast. Every TCP client on 127.0.0.1:41973 must
- *   send "AUTH <token>" within 500 ms (verified in constant time) before any command is accepted.
- * - Unauthenticated/rogue local apps are rejected immediately with ERR_AUTH and cannot disrupt an
- *   already-authenticated Touchpad Cursor session.
+ *   via an explicit DUMP-permission-protected broadcast.
+ * - Mutual HMAC-SHA256 challenge-response on 127.0.0.1:41973 within {@link #AUTH_HANDSHAKE_TIMEOUT_MS}
+ *   (300 ms) using bounded {@link BridgeAuthUtil#MAX_PROTOCOL_LINE_BYTES} (256-byte) line reads:
+ *     1. Server -> Client: {@link #AUTH_CHALLENGE_PREFIX} + 32-hex serverNonce
+ *     2. Client -> Server: {@link #AUTH2_CMD_PREFIX} + 32-hex clientNonce + " " + 64-hex clientHmac
+ *     3. Server -> Client: {@link #AUTH2_OK_PREFIX} + 64-hex serverHmac (or {@link #AUTH_ERR_REPLY})
+ * - The raw 256-bit token never crosses the TCP socket. Unauthenticated/rogue local apps are
+ *   rejected immediately with {@link #AUTH_ERR_REPLY} and cannot displace an active session.
  * - Reads the physical touchscreen directly from Linux kernel `/dev/input/eventX` and injects clean
- *   single-pointer ACTION_DOWN -> ACTION_MOVE -> ACTION_UP streams (deviceId=-1) at 120 FPS.
+ *   single-pointer ACTION_DOWN -> ACTION_MOVE -> ACTION_UP streams (deviceId=-1) at up to the
+ *   display's refresh rate.
  */
 public final class MouseBridgeDaemon {
+
+    /**
+     * Injectable OS/input backend seam so MouseBridgeDaemon's TCP socket server, mutual HMAC-SHA256
+     * handshake, bounded framing, slot caps, and command parser can run end-to-end on a plain JVM
+     * without Android runtime stubs.
+     */
+    interface DaemonBackend {
+        long uptimeMillis();
+        boolean injectHoverProbe();
+        void injectTouchClick(float x, float y, long holdMs);
+        void injectSmoothSwipe(float sx, float sy, float ex, float ey, long durationMs);
+        boolean injectTouchEvent(
+                long downTime, long eventTime, int action, float x, float y, float pressure);
+        void deliverAuthToken(String reason, String token);
+    }
 
     public static final String BIND_HOST = "127.0.0.1";
     public static final int PORT = 41973;
@@ -60,12 +80,13 @@ public final class MouseBridgeDaemon {
     /** Kept for defense-in-depth compatibility with TouchpadOverlayView. */
     public static final int SYNTHETIC_POINTER_ID = 15;
 
+    static final int AUTH_HANDSHAKE_TIMEOUT_MS = 300;
+    static final int MAX_PENDING_AUTH_HANDLERS = 6;
+
     private static final int INJECT_INPUT_EVENT_MODE_ASYNC = 0;
     private static final int DEFAULT_DISPLAY_ID = 0;
     private static final int VIRTUAL_DEVICE_ID = KeyCharacterMap.VIRTUAL_KEYBOARD; // -1
 
-    private static final int AUTH_HANDSHAKE_TIMEOUT_MS = 300;
-    private static final int MAX_PENDING_AUTH_HANDLERS = 6;
     private static final int MAX_CONCURRENT_ASYNC_OPS = 2;
     private static final long TOKEN_REDELIVERY_MIN_INTERVAL_MS = 10_000L;
     private static final String TARGET_RECEIVER_COMPONENT =
@@ -75,7 +96,7 @@ public final class MouseBridgeDaemon {
     private static final float MAX_COORD_BOUND = 20000f;
     private static final int MAX_DISPLAY_DIM = 16384;
 
-    private static final long MIN_MOVE_INJECT_INTERVAL_MS = 8L; // ~120 Hz
+    private static final long MIN_MOVE_INJECT_INTERVAL_MS = 8L; // ~120 Hz cap
     private static final float MIN_SCROLL_COMMIT_TRAVEL_PX = 18f;
 
     private static final int SESSION_NONE = 0;
@@ -83,21 +104,16 @@ public final class MouseBridgeDaemon {
     private static final int SESSION_SCROLL = 2;
 
     private final boolean verbose;
-    private final String sessionAuthToken = BridgeAuthUtil.generateToken();
+    private final int bindPort;
+    private final String sessionAuthToken;
+    private final DaemonBackend backend;
     private final AtomicInteger pendingAuthHandlers = new AtomicInteger(0);
     private final AtomicInteger activeAsyncOps = new AtomicInteger(0);
     private final AtomicInteger clientSeq = new AtomicInteger(0);
     private final Object tokenDeliverLock = new Object();
-    private final Object injectLock = new Object();
     private long lastTokenDeliverMs = 0L;
 
-    private Object inputManagerInstance;
-    private Method injectMethod;
-    private Method setDisplayIdMethod;
-
-    // Pre-allocated single-pointer buffers for zero-GC injection
-    private final MotionEvent.PointerProperties[] singleProp = new MotionEvent.PointerProperties[1];
-    private final MotionEvent.PointerCoords[] singleCoord = new MotionEvent.PointerCoords[1];
+    private volatile ServerSocket serverSocket = null;
 
     // Bidirectional authenticated client socket output (protected by clientOutLock)
     private final Object clientOutLock = new Object();
@@ -166,79 +182,180 @@ public final class MouseBridgeDaemon {
             }
         }
         System.out.println("MouseBridgeDaemon V5 (Evdev Real-Time + Mutual HMAC-SHA256 Auth) starting...");
-        MouseBridgeDaemon daemon = new MouseBridgeDaemon(verboseMode);
-        daemon.run();
+        AndroidBackend androidBackend = new AndroidBackend();
+        if (!androidBackend.initInputManager()) {
+            System.exit(1);
+            return;
+        }
+        MouseBridgeDaemon daemon = new MouseBridgeDaemon(
+                verboseMode, PORT, BridgeAuthUtil.generateToken(), androidBackend);
+        daemon.runAndroidMain();
     }
 
-    private MouseBridgeDaemon(boolean verbose) {
+    private MouseBridgeDaemon(
+            boolean verbose, int bindPort, String sessionAuthToken, DaemonBackend backend) {
         this.verbose = verbose;
-        MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
-        p.id = 0;
-        p.toolType = MotionEvent.TOOL_TYPE_FINGER;
-        singleProp[0] = p;
-
-        MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
-        c.size = 1.0f;
-        singleCoord[0] = c;
+        this.bindPort = bindPort;
+        this.sessionAuthToken = sessionAuthToken;
+        this.backend = backend;
     }
 
-    private boolean initInputManager() {
-        // 1. Direct Binder via ServiceManager -> IInputManager.Stub.asInterface (Android 8-16 + HyperOS)
+    /** Package-private factory for loopback integration tests on a plain JVM (bindPort=0 for ephemeral). */
+    static MouseBridgeDaemon createForTest(
+            int bindPort,
+            String sessionAuthToken,
+            DaemonBackend backend,
+            boolean evdevReady,
+            EvdevTouchTracker.DeviceSpec evdevSpec) {
+        MouseBridgeDaemon d = new MouseBridgeDaemon(false, bindPort, sessionAuthToken, backend);
+        if (evdevReady && evdevSpec != null) {
+            synchronized (d.evdevLock) {
+                d.evdevSpec = evdevSpec;
+                d.evdevTracker = new EvdevTouchTracker(evdevSpec);
+                d.evdevReady = true;
+            }
+        }
+        return d;
+    }
+
+    /** Binds the loopback socket synchronously and starts the accept loop on a daemon thread. */
+    int startServerAsync() throws java.io.IOException {
+        InetAddress loopback = InetAddress.getByName(BIND_HOST);
+        final ServerSocket server = new ServerSocket();
+        server.setReuseAddress(true);
+        server.bind(new InetSocketAddress(loopback, bindPort), 16);
+        serverSocket = server;
+        int boundPort = server.getLocalPort();
+
+        Thread acceptThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                runAcceptLoop(server);
+            }
+        }, "BridgeAccept-" + boundPort);
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+        return boundPort;
+    }
+
+    void stopServer() {
+        running = false;
+        ServerSocket ss = serverSocket;
+        serverSocket = null;
+        if (ss != null) {
+            try {
+                ss.close();
+            } catch (Throwable ignored) {
+                // Cleanup path: server socket may already be closed.
+            }
+        }
+        Socket active;
+        synchronized (clientOutLock) {
+            active = activeClientSocket;
+            activeClientSocket = null;
+            activeClientOut = null;
+        }
+        if (active != null) {
+            try {
+                active.close();
+            } catch (Throwable ignored) {
+                // Cleanup path: client socket may already be closed.
+            }
+        }
+    }
+
+    int getPendingAuthCountForTest() {
+        return pendingAuthHandlers.get();
+    }
+
+    boolean hasActiveClientForTest() {
+        synchronized (clientOutLock) {
+            return activeClientSocket != null && !activeClientSocket.isClosed();
+        }
+    }
+
+    boolean isRunningForTest() {
+        return running;
+    }
+
+    private void runAndroidMain() {
         try {
-            Class<?> smCls = Class.forName("android.os.ServiceManager");
-            Method getService = smCls.getMethod("getService", String.class);
-            IBinder binder = (IBinder) getService.invoke(null, "input");
-            if (binder != null) {
-                Class<?> stubCls = Class.forName("android.hardware.input.IInputManager$Stub");
-                Method asInterface = stubCls.getMethod("asInterface", IBinder.class);
-                Object iface = asInterface.invoke(null, binder);
-                if (iface != null) {
-                    inputManagerInstance = iface;
-                    injectMethod = iface.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
-                    System.out.println("Resolved IInputManager directly via ServiceManager.");
+            boolean probeOk = backend.injectHoverProbe();
+            System.out.println("Startup inject probe: " + (probeOk ? "OK" : "FAILED"));
+        } catch (SecurityException se) {
+            System.err.println("Startup SecurityException (HyperOS: enable USB Debugging Security Settings): "
+                    + se.getMessage());
+        } catch (Throwable t) {
+            System.err.println("Startup probe exception: " + t);
+        }
+
+        initEvdevReader();
+
+        ServerSocket server = null;
+        try {
+            InetAddress loopback = InetAddress.getByName(BIND_HOST);
+            server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(loopback, bindPort), 8);
+            serverSocket = server;
+            System.out.println("MouseBridgeDaemon V5 listening on " + BIND_HOST + ":" + bindPort
+                    + " (mutual HMAC-SHA256 auth active)");
+
+            // Deliver fresh 256-bit token exclusively to com.touchpadcursor/.BridgeAuthReceiver
+            // right after binding the socket so reconnects succeed immediately.
+            deliverAuthTokenAsync("startup", true);
+
+            runAcceptLoop(server);
+        } catch (Throwable t) {
+            if (running) {
+                System.err.println("MouseBridgeDaemon server error: " + t);
+            }
+        } finally {
+            serverSocket = null;
+            if (server != null) {
+                try {
+                    server.close();
+                } catch (Throwable ignored) {
+                    // Cleanup path: server socket closing on exit.
                 }
             }
-        } catch (Throwable t) {
-            System.err.println("Direct IInputManager lookup failed, trying fallback: " + t);
         }
+    }
 
-        // 2. Fallback: InputManagerGlobal.getInstance() (Android 14+)
-        if (inputManagerInstance == null || injectMethod == null) {
-            try {
-                Class<?> globalCls = Class.forName("android.hardware.input.InputManagerGlobal");
-                Method getInst = globalCls.getMethod("getInstance");
-                inputManagerInstance = getInst.invoke(null);
-                injectMethod = globalCls.getMethod("injectInputEvent", InputEvent.class, int.class);
-                System.out.println("Resolved InputManagerGlobal.");
-            } catch (Throwable t) {
-                System.err.println("InputManagerGlobal lookup failed: " + t);
-            }
-        }
-
-        // 3. Fallback: InputManager.getInstance() (Android 8-13)
-        if (inputManagerInstance == null || injectMethod == null) {
-            try {
-                Class<?> imCls = Class.forName("android.hardware.input.InputManager");
-                Method getInst = imCls.getMethod("getInstance");
-                inputManagerInstance = getInst.invoke(null);
-                injectMethod = imCls.getMethod("injectInputEvent", InputEvent.class, int.class);
-                System.out.println("Resolved InputManager.");
-            } catch (Throwable t) {
-                System.err.println("InputManager lookup failed: " + t);
-            }
-        }
-
+    private void runAcceptLoop(ServerSocket server) {
         try {
-            setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
-        } catch (Throwable ignored) {
-            setDisplayIdMethod = null;
+            while (running) {
+                final Socket client = server.accept();
+                if (pendingAuthHandlers.get() >= MAX_PENDING_AUTH_HANDLERS) {
+                    try {
+                        client.close();
+                    } catch (Throwable ignored) {
+                        // Cleanup path: immediately dropping excess unauthenticated connection.
+                    }
+                    continue;
+                }
+                client.setTcpNoDelay(true);
+                pendingAuthHandlers.incrementAndGet();
+                Thread handler = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        handleClient(client);
+                    }
+                }, "BridgeClient-" + clientSeq.incrementAndGet());
+                handler.setDaemon(true);
+                handler.start();
+            }
+        } catch (Throwable t) {
+            if (running) {
+                System.err.println("MouseBridgeDaemon accept error: " + t);
+            }
+        } finally {
+            try {
+                server.close();
+            } catch (Throwable ignored) {
+                // Cleanup path: server socket closing on accept loop exit.
+            }
         }
-
-        boolean ok = inputManagerInstance != null && injectMethod != null;
-        if (!ok) {
-            System.err.println("FATAL: could not obtain any InputManager/IInputManager instance.");
-        }
-        return ok;
     }
 
     private void initEvdevReader() {
@@ -321,6 +438,7 @@ public final class MouseBridgeDaemon {
                     try {
                         proc.destroy();
                     } catch (Throwable ignored) {
+                        // Cleanup path: getevent process already exited.
                     }
                 }
             }
@@ -365,73 +483,8 @@ public final class MouseBridgeDaemon {
         }
     }
 
-    private void run() {
-        if (!initInputManager()) {
-            System.exit(1);
-            return;
-        }
-
-        try {
-            boolean probeOk = injectHoverProbe();
-            System.out.println("Startup inject probe: " + (probeOk ? "OK" : "FAILED"));
-        } catch (SecurityException se) {
-            System.err.println("Startup SecurityException (HyperOS: enable USB Debugging Security Settings): "
-                    + se.getMessage());
-        } catch (Throwable t) {
-            System.err.println("Startup probe exception: " + t);
-        }
-
-        initEvdevReader();
-
-        ServerSocket server = null;
-        try {
-            InetAddress loopback = InetAddress.getByName(BIND_HOST);
-            server = new ServerSocket();
-            server.setReuseAddress(true);
-            server.bind(new InetSocketAddress(loopback, PORT), 8);
-            System.out.println("MouseBridgeDaemon V5 listening on " + BIND_HOST + ":" + PORT
-                    + " (mutual HMAC-SHA256 auth active)");
-
-            // Deliver fresh 256-bit token exclusively to com.touchpadcursor/.BridgeAuthReceiver
-            // right after binding the socket so reconnects succeed immediately.
-            deliverAuthTokenAsync("startup", true);
-
-            while (running) {
-                final Socket client = server.accept();
-                if (pendingAuthHandlers.get() >= MAX_PENDING_AUTH_HANDLERS) {
-                    try {
-                        client.close();
-                    } catch (Throwable ignored) {
-                    }
-                    continue;
-                }
-                client.setTcpNoDelay(true);
-                pendingAuthHandlers.incrementAndGet();
-                Thread handler = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        handleClient(client);
-                    }
-                }, "BridgeClient-" + clientSeq.incrementAndGet());
-                handler.setDaemon(true);
-                handler.start();
-            }
-        } catch (Throwable t) {
-            if (running) {
-                System.err.println("MouseBridgeDaemon server error: " + t);
-            }
-        } finally {
-            if (server != null) {
-                try {
-                    server.close();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-    }
-
     private void deliverAuthTokenAsync(final String reason, boolean force) {
-        long now = SystemClock.uptimeMillis();
+        long now = backend.uptimeMillis();
         synchronized (tokenDeliverLock) {
             if (!force && (now - lastTokenDeliverMs) < TOKEN_REDELIVERY_MIN_INTERVAL_MS) {
                 return;
@@ -441,59 +494,11 @@ public final class MouseBridgeDaemon {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                deliverAuthTokenToApp(reason);
+                backend.deliverAuthToken(reason, sessionAuthToken);
             }
         }, "BridgeTokenDeliver");
         t.setDaemon(true);
         t.start();
-    }
-
-    private void deliverAuthTokenToApp(String reason) {
-        // Never print or log sessionAuthToken anywhere.
-        String[] userTargets = new String[]{"current", "0"};
-        for (int i = 0; i < userTargets.length; i++) {
-            Process proc = null;
-            try {
-                ProcessBuilder pb = new ProcessBuilder(
-                        "/system/bin/am", "broadcast",
-                        "--user", userTargets[i],
-                        "--receiver-include-background",
-                        "-f", "32",
-                        "-n", TARGET_RECEIVER_COMPONENT,
-                        "-a", BridgeAuthUtil.ACTION_BRIDGE_TOKEN,
-                        "--es", BridgeAuthUtil.EXTRA_TOKEN, sessionAuthToken);
-                pb.redirectErrorStream(true);
-                proc = pb.start();
-                String completedLine = "";
-                try (BufferedReader br = new BufferedReader(
-                        new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        if (line.startsWith("Broadcast completed:")) {
-                            completedLine = line.trim();
-                        }
-                    }
-                }
-                int exitCode = proc.waitFor();
-                if (exitCode == 0 && !completedLine.isEmpty()) {
-                    System.out.println("Auth token delivered (" + reason + ", user="
-                            + userTargets[i] + "): " + completedLine);
-                    return;
-                }
-                System.err.println("Auth token broadcast attempt (" + reason + ", user="
-                        + userTargets[i] + ") exit=" + exitCode);
-            } catch (Throwable t) {
-                System.err.println("Auth token broadcast error (" + reason + ", user="
-                        + userTargets[i] + "): " + t.getClass().getSimpleName());
-            } finally {
-                if (proc != null) {
-                    try {
-                        proc.destroy();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        }
     }
 
     private void handleClient(Socket client) {
@@ -566,9 +571,11 @@ public final class MouseBridgeDaemon {
                 activeClientOut = out;
             }
             if (previousSocket != null && previousSocket != s) {
+                cancelActiveEvdevSession(false);
                 try {
                     previousSocket.close();
                 } catch (Throwable ignored) {
+                    // Cleanup path: displaced client socket may already be closed.
                 }
             }
 
@@ -586,7 +593,10 @@ public final class MouseBridgeDaemon {
                     sendClientLine(reply);
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            if (verbose) {
+                System.err.println("BridgeClient handler ended: " + t.getClass().getSimpleName());
+            }
         } finally {
             if (pendingSlotHeld) {
                 pendingAuthHandlers.decrementAndGet();
@@ -616,7 +626,10 @@ public final class MouseBridgeDaemon {
                 activeClientOut.write(line);
                 activeClientOut.write('\n');
                 activeClientOut.flush();
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                if (verbose) {
+                    System.err.println("sendClientLine write failed: " + t.getClass().getSimpleName());
+                }
             }
         }
     }
@@ -627,7 +640,7 @@ public final class MouseBridgeDaemon {
 
         try {
             if ("PING".equals(cmd)) {
-                boolean ok = injectHoverProbe();
+                boolean ok = backend.injectHoverProbe();
                 if (!ok) {
                     return "ERR_INJECT";
                 }
@@ -639,12 +652,20 @@ public final class MouseBridgeDaemon {
             }
             if ("QUIT".equals(cmd)) {
                 running = false;
+                ServerSocket ss = serverSocket;
+                if (ss != null) {
+                    try {
+                        ss.close();
+                    } catch (Throwable ignored) {
+                        // Cleanup path: unblocking accept() during graceful QUIT.
+                    }
+                }
                 return "BYE";
             }
             // Instant click when 0 fingers are down: C <x> <y>
             if ("C".equals(cmd) && parts.length >= 3) {
                 cancelActiveEvdevSession(false);
-                injectTouchClick(parseCoord(parts[1]), parseCoord(parts[2]), 12L);
+                backend.injectTouchClick(parseCoord(parts[1]), parseCoord(parts[2]), 12L);
                 return null;
             }
             // Context-menu long-press when 0 fingers are down: R <x> <y>
@@ -660,8 +681,9 @@ public final class MouseBridgeDaemon {
                     @Override
                     public void run() {
                         try {
-                            injectTouchClick(x, y, 600L);
-                        } catch (Throwable ignored) {
+                            backend.injectTouchClick(x, y, 600L);
+                        } catch (Throwable err) {
+                            System.err.println("BridgeRightClick error: " + err.getClass().getSimpleName());
                         } finally {
                             activeAsyncOps.decrementAndGet();
                         }
@@ -687,7 +709,9 @@ public final class MouseBridgeDaemon {
                     @Override
                     public void run() {
                         try {
-                            injectSmoothSwipe(sx, sy, ex, ey, dur);
+                            backend.injectSmoothSwipe(sx, sy, ex, ey, dur);
+                        } catch (Throwable err) {
+                            System.err.println("BridgeSwipe error: " + err.getClass().getSimpleName());
                         } finally {
                             activeAsyncOps.decrementAndGet();
                         }
@@ -781,8 +805,8 @@ public final class MouseBridgeDaemon {
             dragDirty = false;
             sessionMoveCount = 0;
 
-            long now = SystemClock.uptimeMillis();
-            boolean ok = injectTouchEvent(now, now, MotionEvent.ACTION_DOWN, dragCursorX, dragCursorY, 1.0f);
+            long now = backend.uptimeMillis();
+            boolean ok = backend.injectTouchEvent(now, now, MotionEvent.ACTION_DOWN, dragCursorX, dragCursorY, 1.0f);
             if (!ok) {
                 System.err.println("ED ACTION_DOWN failed at (" + dragCursorX + "," + dragCursorY + ")");
                 sendClientLine(String.format(Locale.US, "E %.1f %.1f", dragCursorX, dragCursorY));
@@ -861,8 +885,8 @@ public final class MouseBridgeDaemon {
             sessionMoveCount = 0;
             sessionReanchorCount = 0;
 
-            long now = SystemClock.uptimeMillis();
-            boolean ok = injectTouchEvent(now, now, MotionEvent.ACTION_DOWN, scrollAnchorX, scrollAnchorY, 1.0f);
+            long now = backend.uptimeMillis();
+            boolean ok = backend.injectTouchEvent(now, now, MotionEvent.ACTION_DOWN, scrollAnchorX, scrollAnchorY, 1.0f);
             if (!ok) {
                 System.err.println("ES ACTION_DOWN failed at (" + scrollAnchorX + "," + scrollAnchorY + ")");
                 sendClientLine("SE");
@@ -875,7 +899,7 @@ public final class MouseBridgeDaemon {
 
             // Apply initial axis-lock movement right away so there is zero dead-zone feel
             if (initDx != 0f || initDy != 0f) {
-                applyScrollStepLocked(initDx, initDy, SystemClock.uptimeMillis());
+                applyScrollStepLocked(initDx, initDy, backend.uptimeMillis());
             }
 
             if (verbose) {
@@ -898,8 +922,8 @@ public final class MouseBridgeDaemon {
     private void handleEvdevDragFrameLocked() {
         if (!evdevTracker.isSlotActive(dragSlot)) {
             if (dragDirty) {
-                long now = SystemClock.uptimeMillis();
-                injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, dragCursorX, dragCursorY, 1.0f);
+                long now = backend.uptimeMillis();
+                backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, dragCursorX, dragCursorY, 1.0f);
                 dragDirty = false;
             }
             finishActiveSessionLocked(false, true);
@@ -931,9 +955,9 @@ public final class MouseBridgeDaemon {
             dragDirty = true;
         }
 
-        long now = SystemClock.uptimeMillis();
+        long now = backend.uptimeMillis();
         if (dragDirty && (now - lastMoveInjectMs) >= MIN_MOVE_INJECT_INTERVAL_MS) {
-            injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, dragCursorX, dragCursorY, 1.0f);
+            backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, dragCursorX, dragCursorY, 1.0f);
             sendClientLine(String.format(Locale.US, "P %.1f %.1f", dragCursorX, dragCursorY));
             lastMoveInjectMs = now;
             dragDirty = false;
@@ -944,7 +968,7 @@ public final class MouseBridgeDaemon {
     private void handleEvdevScrollFrameLocked() {
         if (!evdevTracker.isSlotActive(scrollSlot0) || !evdevTracker.isSlotActive(scrollSlot1)) {
             if (scrollPendingDx != 0f || scrollPendingDy != 0f) {
-                applyScrollStepLocked(scrollPendingDx, scrollPendingDy, SystemClock.uptimeMillis());
+                applyScrollStepLocked(scrollPendingDx, scrollPendingDy, backend.uptimeMillis());
                 scrollPendingDx = 0f;
                 scrollPendingDy = 0f;
             }
@@ -980,7 +1004,7 @@ public final class MouseBridgeDaemon {
         scrollPendingDx += dx;
         scrollPendingDy += dy;
 
-        long now = SystemClock.uptimeMillis();
+        long now = backend.uptimeMillis();
         if ((now - lastMoveInjectMs) >= MIN_MOVE_INJECT_INTERVAL_MS
                 && (Math.abs(scrollPendingDx) >= 0.5f || Math.abs(scrollPendingDy) >= 0.5f)) {
             applyScrollStepLocked(scrollPendingDx, scrollPendingDy, now);
@@ -1003,24 +1027,24 @@ public final class MouseBridgeDaemon {
             float remX = nextX - edgeX;
             float remY = nextY - edgeY;
 
-            injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, edgeX, edgeY, 1.0f);
-            injectTouchEvent(sessionDownTimeMs, now + 1L, MotionEvent.ACTION_UP, edgeX, edgeY, 0.0f);
+            backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, edgeX, edgeY, 1.0f);
+            backend.injectTouchEvent(sessionDownTimeMs, now + 1L, MotionEvent.ACTION_UP, edgeX, edgeY, 0.0f);
 
             // Re-anchor cleanly inside the open hole for seamless infinite scrolling
-            long newDown = SystemClock.uptimeMillis();
+            long newDown = backend.uptimeMillis();
             if (newDown <= now + 1L) {
                 newDown = now + 2L;
             }
             sessionDownTimeMs = newDown;
             scrollVirtualX = scrollAnchorX;
             scrollVirtualY = scrollAnchorY;
-            injectTouchEvent(sessionDownTimeMs, newDown, MotionEvent.ACTION_DOWN, scrollAnchorX, scrollAnchorY, 1.0f);
+            backend.injectTouchEvent(sessionDownTimeMs, newDown, MotionEvent.ACTION_DOWN, scrollAnchorX, scrollAnchorY, 1.0f);
             sessionReanchorCount++;
 
             if (remX != 0f || remY != 0f) {
                 scrollVirtualX = clamp(scrollAnchorX + remX, scrollSafeLeft, scrollSafeRight);
                 scrollVirtualY = clamp(scrollAnchorY + remY, scrollSafeTop, scrollSafeBottom);
-                injectTouchEvent(sessionDownTimeMs, newDown + 1L, MotionEvent.ACTION_MOVE,
+                backend.injectTouchEvent(sessionDownTimeMs, newDown + 1L, MotionEvent.ACTION_MOVE,
                         scrollVirtualX, scrollVirtualY, 1.0f);
             }
             sessionMoveCount++;
@@ -1029,7 +1053,7 @@ public final class MouseBridgeDaemon {
 
         scrollVirtualX = nextX;
         scrollVirtualY = nextY;
-        injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, scrollVirtualX, scrollVirtualY, 1.0f);
+        backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, scrollVirtualX, scrollVirtualY, 1.0f);
         sessionMoveCount++;
     }
 
@@ -1045,11 +1069,11 @@ public final class MouseBridgeDaemon {
         int prevMode = sessionMode;
         sessionMode = SESSION_NONE;
 
-        long now = SystemClock.uptimeMillis();
+        long now = backend.uptimeMillis();
         int action = cancelAction ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP;
 
         if (prevMode == SESSION_DRAG) {
-            injectTouchEvent(sessionDownTimeMs, now, action, dragCursorX, dragCursorY, 0.0f);
+            backend.injectTouchEvent(sessionDownTimeMs, now, action, dragCursorX, dragCursorY, 0.0f);
             if (verbose) {
                 System.out.println(String.format(
                         Locale.US, "ED end action=%s moves=%d final=(%.1f,%.1f)",
@@ -1059,7 +1083,7 @@ public final class MouseBridgeDaemon {
                 sendClientLine(String.format(Locale.US, "E %.1f %.1f", dragCursorX, dragCursorY));
             }
         } else if (prevMode == SESSION_SCROLL) {
-            injectTouchEvent(sessionDownTimeMs, now, action, scrollVirtualX, scrollVirtualY, 0.0f);
+            backend.injectTouchEvent(sessionDownTimeMs, now, action, scrollVirtualX, scrollVirtualY, 0.0f);
             if (verbose) {
                 System.out.println(String.format(
                         Locale.US, "ES end action=%s moves=%d reanchors=%d travel=%.1f",
@@ -1071,103 +1095,245 @@ public final class MouseBridgeDaemon {
         }
     }
 
-    // ---- Standard single-pointer injection helpers ----
+    // ---- Android production backend (IInputManager reflection + am broadcast) ----
 
-    private boolean injectHoverProbe() {
-        long now = SystemClock.uptimeMillis();
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
-        props[0] = new MotionEvent.PointerProperties();
-        props[0].id = 0;
-        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+    private static final class AndroidBackend implements DaemonBackend {
 
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
-        coords[0] = new MotionEvent.PointerCoords();
-        coords[0].x = 1f;
-        coords[0].y = 1f;
-        coords[0].pressure = 0f;
-        coords[0].size = 1f;
+        private final Object injectLock = new Object();
+        private final MotionEvent.PointerProperties[] singleProp = new MotionEvent.PointerProperties[1];
+        private final MotionEvent.PointerCoords[] singleCoord = new MotionEvent.PointerCoords[1];
 
-        MotionEvent ev = MotionEvent.obtain(
-                now, now, MotionEvent.ACTION_HOVER_MOVE,
-                1, props, coords,
-                0, 0, 1.0f, 1.0f,
-                VIRTUAL_DEVICE_ID, 0, InputDevice.SOURCE_MOUSE, 0);
-        try {
-            return inject(ev);
-        } finally {
-            ev.recycle();
+        private Object inputManagerInstance;
+        private Method injectMethod;
+        private Method setDisplayIdMethod;
+
+        AndroidBackend() {
+            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+            p.id = 0;
+            p.toolType = MotionEvent.TOOL_TYPE_FINGER;
+            singleProp[0] = p;
+
+            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+            c.size = 1.0f;
+            singleCoord[0] = c;
         }
-    }
 
-    private void injectTouchClick(float x, float y, long holdMs) {
-        long downTime = SystemClock.uptimeMillis();
-        injectTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 1.0f);
-        if (holdMs > 0L) {
-            SystemClock.sleep(holdMs);
+        boolean initInputManager() {
+            // 1. Direct Binder via ServiceManager -> IInputManager.Stub.asInterface (Android 8-16 + HyperOS)
+            try {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                Method getService = smCls.getMethod("getService", String.class);
+                IBinder binder = (IBinder) getService.invoke(null, "input");
+                if (binder != null) {
+                    Class<?> stubCls = Class.forName("android.hardware.input.IInputManager$Stub");
+                    Method asInterface = stubCls.getMethod("asInterface", IBinder.class);
+                    Object iface = asInterface.invoke(null, binder);
+                    if (iface != null) {
+                        inputManagerInstance = iface;
+                        injectMethod = iface.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
+                        System.out.println("Resolved IInputManager directly via ServiceManager.");
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("Direct IInputManager lookup failed, trying fallback: " + t);
+            }
+
+            // 2. Fallback: InputManagerGlobal.getInstance() (Android 14+)
+            if (inputManagerInstance == null || injectMethod == null) {
+                try {
+                    Class<?> globalCls = Class.forName("android.hardware.input.InputManagerGlobal");
+                    Method getInst = globalCls.getMethod("getInstance");
+                    inputManagerInstance = getInst.invoke(null);
+                    injectMethod = globalCls.getMethod("injectInputEvent", InputEvent.class, int.class);
+                    System.out.println("Resolved InputManagerGlobal.");
+                } catch (Throwable t) {
+                    System.err.println("InputManagerGlobal lookup failed: " + t);
+                }
+            }
+
+            // 3. Fallback: InputManager.getInstance() (Android 8-13)
+            if (inputManagerInstance == null || injectMethod == null) {
+                try {
+                    Class<?> imCls = Class.forName("android.hardware.input.InputManager");
+                    Method getInst = imCls.getMethod("getInstance");
+                    inputManagerInstance = getInst.invoke(null);
+                    injectMethod = imCls.getMethod("injectInputEvent", InputEvent.class, int.class);
+                    System.out.println("Resolved InputManager.");
+                } catch (Throwable t) {
+                    System.err.println("InputManager lookup failed: " + t);
+                }
+            }
+
+            try {
+                setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+            } catch (Throwable ignored) {
+                // Optional hidden API not present on every Android version; defaults to display 0.
+                setDisplayIdMethod = null;
+            }
+
+            boolean ok = inputManagerInstance != null && injectMethod != null;
+            if (!ok) {
+                System.err.println("FATAL: could not obtain any InputManager/IInputManager instance.");
+            }
+            return ok;
         }
-        long upTime = SystemClock.uptimeMillis();
-        injectTouchEvent(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0.0f);
-    }
 
-    private void injectSmoothSwipe(float sx, float sy, float ex, float ey, long durationMs) {
-        long downTime = SystemClock.uptimeMillis();
-        injectTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, sx, sy, 1.0f);
-
-        int steps = Math.max(6, (int) (durationMs / 16L));
-        long sleepStep = Math.max(8L, durationMs / steps);
-        for (int i = 1; i <= steps; i++) {
-            SystemClock.sleep(sleepStep);
-            float t = (float) i / (float) steps;
-            float cx = sx + (ex - sx) * t;
-            float cy = sy + (ey - sy) * t;
-            injectTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy, 1.0f);
+        @Override
+        public long uptimeMillis() {
+            return SystemClock.uptimeMillis();
         }
-        injectTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, ex, ey, 0.0f);
-    }
 
-    private boolean injectTouchEvent(long downTime, long eventTime, int action, float x, float y, float pressure) {
-        synchronized (injectLock) {
-            singleProp[0].id = 0;
-            singleProp[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
-            singleCoord[0].clear();
-            singleCoord[0].x = x;
-            singleCoord[0].y = y;
-            singleCoord[0].pressure = pressure;
-            singleCoord[0].size = 1.0f;
+        @Override
+        public void deliverAuthToken(String reason, String token) {
+            // Never print or log sessionAuthToken anywhere.
+            String[] userTargets = new String[]{"current", "0"};
+            for (int i = 0; i < userTargets.length; i++) {
+                Process proc = null;
+                try {
+                    ProcessBuilder pb = new ProcessBuilder(
+                            "/system/bin/am", "broadcast",
+                            "--user", userTargets[i],
+                            "--receiver-include-background",
+                            "-f", "32",
+                            "-n", TARGET_RECEIVER_COMPONENT,
+                            "-a", BridgeAuthUtil.ACTION_BRIDGE_TOKEN,
+                            "--es", BridgeAuthUtil.EXTRA_TOKEN, token);
+                    pb.redirectErrorStream(true);
+                    proc = pb.start();
+                    String completedLine = "";
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            if (line.startsWith("Broadcast completed:")) {
+                                completedLine = line.trim();
+                            }
+                        }
+                    }
+                    int exitCode = proc.waitFor();
+                    if (exitCode == 0 && !completedLine.isEmpty()) {
+                        System.out.println("Auth token delivered (" + reason + ", user="
+                                + userTargets[i] + "): " + completedLine);
+                        return;
+                    }
+                    System.err.println("Auth token broadcast attempt (" + reason + ", user="
+                            + userTargets[i] + ") exit=" + exitCode);
+                } catch (Throwable t) {
+                    System.err.println("Auth token broadcast error (" + reason + ", user="
+                            + userTargets[i] + "): " + t.getClass().getSimpleName());
+                } finally {
+                    if (proc != null) {
+                        try {
+                            proc.destroy();
+                        } catch (Throwable ignored) {
+                            // Cleanup path: broadcast process already exited.
+                        }
+                    }
+                }
+            }
+        }
+
+        @Override
+        public boolean injectHoverProbe() {
+            long now = SystemClock.uptimeMillis();
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+            props[0] = new MotionEvent.PointerProperties();
+            props[0].id = 0;
+            props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+            coords[0] = new MotionEvent.PointerCoords();
+            coords[0].x = 1f;
+            coords[0].y = 1f;
+            coords[0].pressure = 0f;
+            coords[0].size = 1f;
 
             MotionEvent ev = MotionEvent.obtain(
-                    downTime, eventTime, action,
-                    1, singleProp, singleCoord,
+                    now, now, MotionEvent.ACTION_HOVER_MOVE,
+                    1, props, coords,
                     0, 0, 1.0f, 1.0f,
-                    VIRTUAL_DEVICE_ID, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+                    VIRTUAL_DEVICE_ID, 0, InputDevice.SOURCE_MOUSE, 0);
             try {
                 return inject(ev);
             } finally {
                 ev.recycle();
             }
         }
-    }
 
-    private boolean inject(InputEvent event) {
-        if (setDisplayIdMethod != null) {
-            try {
-                setDisplayIdMethod.invoke(event, DEFAULT_DISPLAY_ID);
-            } catch (Throwable ignored) {
+        @Override
+        public void injectTouchClick(float x, float y, long holdMs) {
+            long downTime = SystemClock.uptimeMillis();
+            injectTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 1.0f);
+            if (holdMs > 0L) {
+                SystemClock.sleep(holdMs);
+            }
+            long upTime = SystemClock.uptimeMillis();
+            injectTouchEvent(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0.0f);
+        }
+
+        @Override
+        public void injectSmoothSwipe(float sx, float sy, float ex, float ey, long durationMs) {
+            long downTime = SystemClock.uptimeMillis();
+            injectTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, sx, sy, 1.0f);
+
+            int steps = Math.max(6, (int) (durationMs / 16L));
+            long sleepStep = Math.max(8L, durationMs / steps);
+            for (int i = 1; i <= steps; i++) {
+                SystemClock.sleep(sleepStep);
+                float t = (float) i / (float) steps;
+                float cx = sx + (ex - sx) * t;
+                float cy = sy + (ey - sy) * t;
+                injectTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy, 1.0f);
+            }
+            injectTouchEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, ex, ey, 0.0f);
+        }
+
+        @Override
+        public boolean injectTouchEvent(long downTime, long eventTime, int action, float x, float y, float pressure) {
+            synchronized (injectLock) {
+                singleProp[0].id = 0;
+                singleProp[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+                singleCoord[0].clear();
+                singleCoord[0].x = x;
+                singleCoord[0].y = y;
+                singleCoord[0].pressure = pressure;
+                singleCoord[0].size = 1.0f;
+
+                MotionEvent ev = MotionEvent.obtain(
+                        downTime, eventTime, action,
+                        1, singleProp, singleCoord,
+                        0, 0, 1.0f, 1.0f,
+                        VIRTUAL_DEVICE_ID, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+                try {
+                    return inject(ev);
+                } finally {
+                    ev.recycle();
+                }
             }
         }
-        try {
-            Object res = injectMethod.invoke(
-                    inputManagerInstance, event, INJECT_INPUT_EVENT_MODE_ASYNC);
-            return Boolean.TRUE.equals(res);
-        } catch (InvocationTargetException ite) {
-            if (ite.getCause() instanceof SecurityException) {
-                throw (SecurityException) ite.getCause();
+
+        private boolean inject(InputEvent event) {
+            if (setDisplayIdMethod != null) {
+                try {
+                    setDisplayIdMethod.invoke(event, DEFAULT_DISPLAY_ID);
+                } catch (Throwable ignored) {
+                    // Best-effort displayId tagging on APIs where setDisplayId is hidden/restricted.
+                }
             }
-            System.err.println("injectInputEvent InvocationTargetException: " + ite.getCause());
-            return false;
-        } catch (Throwable t) {
-            System.err.println("injectInputEvent error: " + t);
-            return false;
+            try {
+                Object res = injectMethod.invoke(
+                        inputManagerInstance, event, INJECT_INPUT_EVENT_MODE_ASYNC);
+                return Boolean.TRUE.equals(res);
+            } catch (InvocationTargetException ite) {
+                if (ite.getCause() instanceof SecurityException) {
+                    throw (SecurityException) ite.getCause();
+                }
+                System.err.println("injectInputEvent InvocationTargetException: " + ite.getCause());
+                return false;
+            } catch (Throwable t) {
+                System.err.println("injectInputEvent error: " + t);
+                return false;
+            }
         }
     }
 

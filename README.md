@@ -6,7 +6,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Sketchydude/touchpad-cursor)](https://github.com/Sketchydude/touchpad-cursor/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Native Android application (**100% pure Java 11**, **zero third-party libraries**, **no Gradle**, **no JNI**, **no root**) that turns the inner area of your phone's screen into a laptop-style touchpad controlling a floating cursor — featuring **120 FPS simultaneous live dragging** and **continuous pixel-exact 2-finger scrolling**.
+Native Android application (**100% pure Java 11**, **zero third-party libraries**, **no Gradle**, **no JNI**, **no root**) that turns the inner area of your phone's screen into a laptop-style touchpad controlling a floating cursor — featuring **real-time simultaneous live dragging** and **continuous pixel-exact 2-finger scrolling** at up to your display's refresh rate.
 
 Screen edges remain untouched so Android's system navigation gestures always keep working.
 
@@ -33,7 +33,7 @@ Screen edges remain untouched so Android's system navigation gestures always kee
 | **2 consecutive taps** | Double-click | Second tap within `320 ms`, locked on cursor position |
 | **Double-tap & hold on 2nd** *(default)* | **Live simultaneous drag** | Hold `160 ms` on 2nd tap; cursor switches to 4-way cross + translucent halo; configurable click delay (`0–350 ms`, default `180 ms`) prevents pre-clicking before drag |
 | **Touch & hold 1 finger** *(optional)* | **Live simultaneous drag** | Hold `300 ms` stationary (`≤ 12 dp`), with instant `0 ms` clicks |
-| **2 fingers (vertical or horizontal)** | **120 FPS live scrolling** | Speed regulator (`0.2×–3.0×`) and optional inverted scroll |
+| **2 fingers (vertical or horizontal)** | **Real-time live scrolling** | Continuous pixel-exact scroll (up to display refresh rate), speed regulator (`0.2×–3.0×`), optional invert |
 | **2 stationary fingers** *(or long press)* | Right click / context menu | `< 320 ms` without movement (configurable in Settings) |
 | **3 fingers tap** | Disable touchpad mode | Duration `< 450 ms`, movement `< 20 dp` |
 
@@ -51,7 +51,7 @@ Screen edges remain untouched so Android's system navigation gestures always kee
 
 Touchpad Cursor works in **two modes**:
 1. **Standard Mode (No PC / No ADB needed):** clicks, double-clicks, right-click, 3-finger deactivate, and fallback scrolling work right after installing the APK and enabling Accessibility.
-2. **Evdev Real-Time V5 Mode (Optional, 1 ADB command, no root):** unlocks **120 FPS simultaneous live drag** and **continuous pixel-exact 2-finger scrolling** that survive unplugging USB until the phone reboots.
+2. **Evdev Real-Time V5 Mode (Optional, 1 ADB command, no root):** unlocks **simultaneous live drag** and **continuous pixel-exact 2-finger scrolling** (up to your display's refresh rate) that survive unplugging USB until the phone reboots.
 
 ### Option A — Standard Android (Pixel, Samsung, Motorola, AOSP)
 
@@ -63,7 +63,7 @@ Touchpad Cursor works in **two modes**:
 3. On **Android 13+**, if the Accessibility toggle is greyed out by *Restricted settings*:
    - Go to **Settings → Apps → Touchpad Cursor → ⋮ (top right) → Allow restricted settings** *(or run `adb shell appops set com.touchpadcursor ACCESS_RESTRICTED_SETTINGS allow`)*.
 4. Enable **Touchpad Cursor** in **Settings → Accessibility**.
-5. *(Optional, for 120 FPS live drag & scroll)* Start the **Evdev Real-Time V5 Engine** below.
+5. *(Optional, for simultaneous live drag & continuous scroll)* Start the **Evdev Real-Time V5 Engine** below.
 
 ### Option B — Xiaomi / HyperOS
 
@@ -138,7 +138,7 @@ Because Accessibility Services have broad capabilities on Android, every permiss
 - **`INTERNET`**: used **exclusively** on loopback `127.0.0.1:41973` to talk to the local `MouseBridgeDaemon`. The app never connects to any external server, has `android:usesCleartextTraffic="false"`, and contains zero analytics/telemetry SDKs.
 - **`POST_NOTIFICATIONS`**: used only for the persistent control notification (Pause / Settings / Exit).
 - **No `SYSTEM_ALERT_WINDOW` or `WRITE_SETTINGS`**.
-- **`canRetrieveWindowContent="true"` & `flagRetrieveInteractiveWindows`**: required by Android solely so `getWindows()` can detect when the on-screen keyboard (`TYPE_INPUT_METHOD`) opens to auto-pause the touchpad, and so `LiveScrollHelper` can dispatch scroll actions in no-ADB fallback mode. **No screen text, passwords, or personal data are ever read, logged, or stored.**
+- **`canRetrieveWindowContent="true"` & `flagRetrieveInteractiveWindows`**: required by Android API 26+ solely so `getWindows()` can detect when the on-screen keyboard (`TYPE_INPUT_METHOD`) opens to auto-pause the touchpad, and so `LiveScrollHelper` can dispatch scroll actions in no-ADB fallback mode (see the full rationale and audit grep in [`SECURITY.md`](SECURITY.md#accessibility-permission-rationale)). **No screen text, passwords, or personal data are ever read, logged, or stored.** Users who prefer not to rely on keyboard window detection can turn off **Pause with keyboard** in Settings (or choose not to enable the accessibility service).
 - **Backup excluded**: `android:allowBackup="false"`, `android:fullBackupContent="false"`, and `data_extraction_rules.xml` prevent preferences and session tokens from leaving the device via cloud backup or device-to-device transfer.
 
 ---
@@ -150,7 +150,7 @@ Because Accessibility Services have broad capabilities on Android, every permiss
 2. **Evdev Real-Time V5 Daemon (`MouseBridgeDaemon` + `EvdevTouchTracker`):**
    - Pure-Java daemon bundled inside the APK, launched as `shell` (UID `2000`, no root) via `setsid app_process`.
    - Auto-detects the physical touchscreen via `getevent -p` and reads Linux `struct input_event` packets directly from `/dev/input/eventX` (below Android 14's `InputDispatcher` / `InputVerifier`).
-   - Streams clean single-pointer (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) `ACTION_DOWN → ACTION_MOVE → ACTION_UP` events at up to 120 FPS across all 4 screen rotations (`0°`, `90°`, `180°`, `270°`) with seamless edge re-anchoring.
+   - Streams clean single-pointer (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) `ACTION_DOWN → ACTION_MOVE → ACTION_UP` events at up to the display's refresh rate across all 4 screen rotations (`0°`, `90°`, `180°`, `270°`) with seamless edge re-anchoring.
 3. **Mutual HMAC-SHA256 Authentication (`BridgeAuthUtil` + `BridgeAuthReceiver`):**
    - On startup, the daemon generates a fresh 256-bit `SecureRandom` session token (never logged) and delivers it exclusively to `com.touchpadcursor/.BridgeAuthReceiver` via an explicit broadcast protected by `android.permission.DUMP` (held by `shell`/system, inaccessible to third-party apps).
    - Every TCP connection to `127.0.0.1:41973` performs a mutual HMAC-SHA256 challenge-response handshake (`CHAL <serverNonce>` → `AUTH2 <clientNonce> <clientMac>` → `OK AUTH2 <serverMac>`) verified in constant time (`MessageDigest.isEqual`). The raw token never crosses the socket, rogue local servers on port `41973` are rejected, and all socket line reads enforce a hard `256-byte` limit against OOM DoS attacks.
@@ -185,21 +185,28 @@ Signed APKs are written to `dist/` (`dist/touchpad-cursor-vX.Y.Z-bN.apk` + `dist
 > ```
 > Keep a safe backup of your release keystore — it is required for all future updates.
 
-### Running the Unit Tests (29 tests, pure Java)
+### Running the Automated Tests (31 unit + 7 daemon loopback tests, pure Java)
+
+See [`docs/testing.md`](docs/testing.md) and [`docs/manual-test-checklist.md`](docs/manual-test-checklist.md) for the full testing strategy.
 
 ```bash
 ANDROID_JAR="${ANDROID_HOME:-$HOME/Android/Sdk}/platforms/android-34/android.jar"
 mkdir -p build/test-classes
-javac --release 11 -Xlint:all -cp "$ANDROID_JAR" -d build/test-classes \
+javac --release 11 -Xlint:all -Werror -cp "$ANDROID_JAR" -d build/test-classes \
   src/com/touchpadcursor/GeometryState.java \
   src/com/touchpadcursor/TouchpadPrefs.java \
   src/com/touchpadcursor/InjectionMode.java \
+  src/com/touchpadcursor/Diag.java \
+  src/com/touchpadcursor/TouchpadSessionState.java \
   src/com/touchpadcursor/GestureEngine.java \
   src/com/touchpadcursor/EvdevTouchTracker.java \
   src/com/touchpadcursor/LandscapeAutoController.java \
   src/com/touchpadcursor/BridgeAuthUtil.java \
-  test/com/touchpadcursor/TouchpadUnitTests.java
+  src/com/touchpadcursor/MouseBridgeDaemon.java \
+  test/com/touchpadcursor/TouchpadUnitTests.java \
+  test/com/touchpadcursor/MouseBridgeDaemonTests.java
 java -cp "build/test-classes:$ANDROID_JAR" com.touchpadcursor.TouchpadUnitTests
+java -cp "build/test-classes:$ANDROID_JAR" com.touchpadcursor.MouseBridgeDaemonTests
 ```
 
 ---

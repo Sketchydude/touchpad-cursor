@@ -18,11 +18,11 @@
     <string name="injection_mode_bridge_security">Motor Mouse ADB bloqueado: activa \"Depuración USB (Ajustes de seguridad)\"</string>
     <string name="injection_mode_pending">Motor activo: esperando activación del servicio</string>
 
-    <string name="injection_mode_bridge_note">Conectado a MouseBridgeDaemon V5 con autenticación mutua HMAC-SHA256 y lectura directa de la pantalla táctil (/dev/input/eventX). ¡Arrastre simultáneo a 120 FPS y desplazamiento píxel a píxel activos!</string>
+    <string name="injection_mode_bridge_note">Conectado a MouseBridgeDaemon V5 con autenticación mutua HMAC-SHA256 y lectura directa de la pantalla táctil (/dev/input/eventX). ¡Arrastre simultáneo en tiempo real y desplazamiento píxel a píxel activos!</string>
     <string name="injection_mode_no_evdev_note">El daemon V5 está conectado y autenticado para clics instantáneos y desplazamiento suave al soltar, pero no pudo leer /dev/input/eventX en este dispositivo (sin arrastre simultáneo).</string>
     <string name="injection_mode_outdated_note">Una instancia antigua del daemon (sin autenticación mutua V5) sigue ejecutándose en el dispositivo. Copia y ejecuta el comando ADB de abajo (detiene el proceso anterior e inicia V5) y luego toca Reconectar.</string>
     <string name="injection_mode_auth_failed_note">El daemon V5 rechazó la conexión porque el token de sesión cambió o aún no se sincronizó. Toca Reconectar o reinicia el daemon mediante ADB abajo para reenviar el token.</string>
-    <string name="injection_mode_split_note">Los clics y el desplazamiento funcionan sin ADB. Para arrastre 100% simultáneo en vivo y desplazamiento píxel a píxel a 120 FPS, inicia el Motor V5 vía ADB abajo (1 comando, sigue activo al desconectar el cable):</string>
+    <string name="injection_mode_split_note">Los clics y el desplazamiento funcionan sin ADB. Para arrastre simultáneo en vivo y desplazamiento píxel a píxel continuo a la tasa de refresco de la pantalla, inicia el Motor V5 vía ADB abajo (1 comando, sigue activo al desconectar el cable):</string>
     <string name="injection_mode_security_note">En Xiaomi / HyperOS, activa \"Depuración USB (Ajustes de seguridad)\" en Opciones de desarrollador para permitir inyección de eventos (la misma opción que requiere scrcpy) y toca Reconectar.</string>
 
     <string name="btn_copy_adb_cmd">Copiar comando ADB</string>
@@ -87,8 +87,10 @@
     <string name="hero_subtitle_active">Cursor visible — toca para desactivar</string>
     <string name="diag_show">Detalles técnicos ▾</string>
     <string name="diag_hide">Ocultar detalles ▴</string>
+    <string name="btn_copy_diag_log">Copiar registro</string>
+    <string name="toast_diag_log_copied">Registro de diagnóstico copiado</string>
 
-    <string name="badge_v5">V5 • 120 FPS</string>
+    <string name="badge_v5">V5 • Tiempo real</string>
     <string name="badge_partial">V5</string>
     <string name="badge_update">Actualizar</string>
     <string name="badge_auth">Token</string>
@@ -110,7 +112,7 @@
     <string name="gesture_chip_drag">2× y mantener</string>
     <string name="gesture_desc_drag">Arrastre simultáneo en vivo (o mantener 1 dedo)</string>
     <string name="gesture_chip_scroll">2 dedos</string>
-    <string name="gesture_desc_scroll">Desplazamiento 120 FPS (vertical u horizontal)</string>
+    <string name="gesture_desc_scroll">Desplazamiento continuo en vivo (vertical u horizontal)</string>
     <string name="gesture_chip_right_click">2 dedos toque</string>
     <string name="gesture_desc_right_click">Clic derecho / menú contextual</string>
     <string name="gesture_chip_three_fingers">3 dedos</string>

@@ -106,8 +106,8 @@ public final class TouchpadNotificationHelper {
 
         try {
             notificationManager.notify(NOTIFICATION_ID, notification);
-        } catch (SecurityException ignored) {
-            // Permission revoked concurrently
+        } catch (SecurityException se) {
+            Diag.error("Notification", "POST_NOTIFICATIONS denied during notify", se);
         }
     }
 

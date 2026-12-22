@@ -8,10 +8,10 @@ import android.os.Looper;
 import android.os.SystemClock;
 
 /**
- * Dual-engine gesture injector (v3.4.0):
- * 1. MOUSE_BRIDGE V4 (when MouseBridgeDaemon V4 has kernel evdev access):
+ * Dual-engine gesture injector:
+ * 1. MOUSE_BRIDGE V5 (when MouseBridgeDaemon V5 has kernel evdev access):
  *    - Instant 0 ms clicks & right-clicks through the 4-panel physical hole.
- *    - True simultaneous 120 FPS live dragging & continuous pixel-exact 2-finger scrolling
+ *    - True simultaneous live dragging & continuous pixel-exact 2-finger scrolling
  *      driven by kernel `/dev/input/eventX` tracking + clean single-pointer `deviceId = -1`
  *      injection (100% immune to Android 13/14 InputDispatcher & InputVerifier conflicts!).
  *    - Infinite scroll auto-reanchoring at screen edges so long feeds never hit a wall.
@@ -179,7 +179,7 @@ public final class GestureInjector {
         dispatchThroughHole(gesture, x, y, x, y, false);
     }
 
-    // ---- Kernel Evdev-Tracked Live Drag (Protocol V4) ----
+    // ---- Kernel Evdev-Tracked Live Drag (Protocol V5) ----
 
     public void evdevDragStart(float screenX, float screenY, final float sensitivity) {
         cancelPendingEvdevStart();
@@ -214,7 +214,7 @@ public final class GestureInjector {
         handler.postDelayed(start, EVDEV_HOLE_REPOSITION_SETTLE_MS);
     }
 
-    // ---- Kernel Evdev-Tracked Live 2-Finger Scroll (Protocol V4) ----
+    // ---- Kernel Evdev-Tracked Live 2-Finger Scroll (Protocol V5) ----
 
     public void evdevScrollStart(
             float cursorX,

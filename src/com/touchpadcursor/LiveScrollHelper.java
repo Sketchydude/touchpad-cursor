@@ -109,7 +109,8 @@ public final class LiveScrollHelper {
                 return true;
             }
             return scrollable.performAction(fallbackAction);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Diag.error("LiveScroll", "fallback scroll failed", t);
             return false;
         }
     }

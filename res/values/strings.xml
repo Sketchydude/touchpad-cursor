@@ -18,11 +18,11 @@
     <string name="injection_mode_bridge_security">ADB Mouse Engine blocked: enable \"USB debugging (Security settings)\"</string>
     <string name="injection_mode_pending">Active engine: waiting for service activation</string>
 
-    <string name="injection_mode_bridge_note">Connected to MouseBridgeDaemon V5 with mutual HMAC-SHA256 authentication and direct touchscreen reading (/dev/input/eventX). 120 FPS simultaneous live drag and pixel-exact live scrolling active!</string>
+    <string name="injection_mode_bridge_note">Connected to MouseBridgeDaemon V5 with mutual HMAC-SHA256 authentication and direct touchscreen reading (/dev/input/eventX). Real-time simultaneous drag and pixel-exact live scrolling active!</string>
     <string name="injection_mode_no_evdev_note">The V5 daemon is connected and authenticated for instant clicks and smooth scroll on release, but could not read /dev/input/eventX on this device (simultaneous drag unavailable).</string>
     <string name="injection_mode_outdated_note">An older daemon instance (without V5 mutual auth) is still running on this device. Copy and run the ADB command below (it stops the old process and starts V5), then tap Reconnect.</string>
     <string name="injection_mode_auth_failed_note">The V5 daemon rejected the handshake because the session token changed or has not synced yet. Tap Reconnect or restart the daemon via ADB below to re-deliver the token.</string>
-    <string name="injection_mode_split_note">Clicks and scrolling work without ADB. For 100% simultaneous live drag and 120 FPS pixel-exact scrolling, start the V5 Engine via ADB below (1 command, keeps running after unplugging USB):</string>
+    <string name="injection_mode_split_note">Clicks and scrolling work without ADB. For simultaneous live drag and pixel-exact continuous scrolling at up to your display\'s refresh rate, start the V5 Engine via ADB below (1 command, keeps running after unplugging USB):</string>
     <string name="injection_mode_security_note">On Xiaomi / HyperOS, enable \"USB debugging (Security settings)\" in Developer options to allow event injection (same toggle required by scrcpy), then tap Reconnect.</string>
 
     <string name="btn_copy_adb_cmd">Copy ADB command</string>
@@ -87,8 +87,10 @@
     <string name="hero_subtitle_active">Cursor visible — tap to disable</string>
     <string name="diag_show">Technical details ▾</string>
     <string name="diag_hide">Hide details ▴</string>
+    <string name="btn_copy_diag_log">Copy log</string>
+    <string name="toast_diag_log_copied">Diagnostic log copied to clipboard</string>
 
-    <string name="badge_v5">V5 • 120 FPS</string>
+    <string name="badge_v5">V5 • Real-Time</string>
     <string name="badge_partial">V5</string>
     <string name="badge_update">Update</string>
     <string name="badge_auth">Auth</string>
@@ -110,7 +112,7 @@
     <string name="gesture_chip_drag">2× tap &amp; hold</string>
     <string name="gesture_desc_drag">Live simultaneous drag (or hold 1 finger)</string>
     <string name="gesture_chip_scroll">2 fingers</string>
-    <string name="gesture_desc_scroll">120 FPS live scroll (vertical or horizontal)</string>
+    <string name="gesture_desc_scroll">Live continuous scroll (vertical or horizontal)</string>
     <string name="gesture_chip_right_click">2 fingers tap</string>
     <string name="gesture_desc_right_click">Right click / context menu</string>
     <string name="gesture_chip_three_fingers">3 fingers tap</string>
