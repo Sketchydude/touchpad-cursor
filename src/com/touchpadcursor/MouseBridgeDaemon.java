@@ -38,9 +38,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  * - Security hardening: generates a fresh 256-bit cryptographically random session token on
  *   startup (never logged) and delivers it exclusively to com.touchpadcursor/.BridgeAuthReceiver
  *   via an explicit DUMP-permission-protected broadcast. Every TCP client on 127.0.0.1:41973 must
- *   send "AUTH <token>" within 500 ms (verified in constant time) before any command is accepted.
- * - Unauthenticated/rogue local apps are rejected immediately with ERR_AUTH and cannot disrupt an
- *   already-authenticated Touchpad Cursor session.
+ *   complete the Protocol V5 mutual HMAC-SHA256 challenge-response handshake (see BridgeAuthUtil)
+ *   within AUTH_HANDSHAKE_TIMEOUT_MS before any command is accepted:
+ *     1. Server -> Client: AUTH_CHALLENGE_PREFIX ("CHAL ") + <32-hex-server-nonce>
+ *     2. Client -> Server: AUTH2_CMD_PREFIX ("AUTH2 ") + <32-hex-client-nonce> <64-hex-client-hmac>
+ *     3. Server verifies client-hmac in constant time, then replies:
+ *        AUTH2_OK_PREFIX ("OK AUTH2 ") + <64-hex-server-hmac> (verified in constant time by client)
+ *   The raw 256-bit token never traverses the TCP socket.
+ * - Unauthenticated/rogue local apps are rejected immediately with AUTH_ERR_REPLY and cannot
+ *   disrupt an already-authenticated Touchpad Cursor session.
  * - Reads the physical touchscreen directly from Linux kernel `/dev/input/eventX` and injects clean
  *   single-pointer ACTION_DOWN -> ACTION_MOVE -> ACTION_UP streams (deviceId=-1) at 120 FPS.
  */

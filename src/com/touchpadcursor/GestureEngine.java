@@ -10,8 +10,8 @@ package com.touchpadcursor;
  *      double-click (spaced 65 ms apart so Android's 40 ms minimum double-tap gap is satisfied).
  *   2. SINGLE_HOLD (optional): hold 1 finger still for 300 ms (<= 12 dp) -> activates live drag.
  *      Single taps ALWAYS fire immediately with 0 ms delay in this mode!
- * - Kernel Evdev Live Drag & Live 2-Finger Scroll (Protocol V4):
- *   When MouseBridgeDaemon V4 has evdev access, drag and 2-finger scroll hand off to the kernel
+ * - Kernel Evdev Live Drag & Live 2-Finger Scroll (Protocol V5):
+ *   When MouseBridgeDaemon V5 has evdev access, drag and 2-finger scroll hand off to the kernel
  *   evdev reader so Android 14's ACTION_CANCEL on the touchpad overlay does NOT interrupt the
  *   gesture — the 4-way cross & target app follow the physical finger smoothly at 120 FPS until
  *   finger lift!
@@ -73,9 +73,9 @@ public final class GestureEngine {
         void onDragStateChanged(boolean dragging);
         void onDragRequiresBridge();
 
-        /** Kernel evdev-tracked simultaneous live drag (Protocol V4). */
+        /** Kernel evdev-tracked simultaneous live drag (Protocol V5). */
         void onEvdevDragStart(float screenX, float screenY, float sensitivity);
-        /** Kernel evdev-tracked simultaneous 120 FPS 2-finger scroll (Protocol V4). */
+        /** Kernel evdev-tracked simultaneous 120 FPS 2-finger scroll (Protocol V5). */
         void onEvdevScrollStart(
                 float cursorX,
                 float cursorY,
@@ -302,7 +302,7 @@ public final class GestureEngine {
         this.syntheticGuardArmed = false;
     }
 
-    // ---- Remote Evdev Session Callbacks (from MouseBridgeDaemon V4) ----
+    // ---- Remote Evdev Session Callbacks (from MouseBridgeDaemon V5) ----
 
     public void onRemoteCursorMoved(float screenX, float screenY) {
         if (state != State.DRAGGING_EVDEV) {
@@ -383,7 +383,7 @@ public final class GestureEngine {
             return;
         }
 
-        // While MouseBridgeDaemon V4 owns live drag/scroll via kernel /dev/input/eventX:
+        // While MouseBridgeDaemon V5 owns live drag/scroll via kernel /dev/input/eventX:
         // Android 14's InputDispatcher intentionally sends ACTION_CANCEL to TouchpadOverlayView
         // when deviceId=-1 ACTION_DOWN is injected. Ignore that ACTION_CANCEL until lift!
         if (state == State.DRAGGING_EVDEV || state == State.SCROLLING_EVDEV) {
