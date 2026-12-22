@@ -88,6 +88,11 @@
     <string name="diag_show">Technical details ▾</string>
     <string name="diag_hide">Hide details ▴</string>
 
+    <string name="btn_copy_diag_log">Copy log</string>
+    <string name="toast_diag_log_copied">Diagnostic log copied to clipboard</string>
+    <string name="pref_verbose_diag_title">Verbose diagnostics</string>
+    <string name="pref_verbose_diag_desc">Include coordinates and layout details in the local log (off by default)</string>
+
     <string name="badge_v5">V5 • 120 FPS</string>
     <string name="badge_partial">V5</string>
     <string name="badge_update">Update</string>

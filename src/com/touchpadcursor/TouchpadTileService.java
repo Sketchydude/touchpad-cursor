@@ -22,7 +22,8 @@ public final class TouchpadTileService extends TileService {
             TileService.requestListeningState(
                     context.getApplicationContext(),
                     new ComponentName(context.getApplicationContext(), TouchpadTileService.class));
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Diag.log("TileService", "requestListeningState failed", t);
         }
     }
 

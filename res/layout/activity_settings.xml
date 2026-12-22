@@ -311,6 +311,15 @@
                 android:textSize="11sp"
                 android:visibility="gone" />
 
+            <LinearLayout android:id="@+id/container_diag_controls" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent" android:orientation="vertical" android:visibility="gone">
+
+                <Button android:background="@drawable/btn_secondary_pill" android:fontFamily="sans-serif-medium" android:id="@+id/btn_copy_diag_log" android:layout_height="36dp" android:layout_width="wrap_content" android:minWidth="0dp" android:paddingEnd="16dp" android:paddingStart="16dp" android:stateListAnimator="@null" android:text="@string/btn_copy_diag_log" android:textAllCaps="false" android:textColor="@color/btn_secondary_text" android:textSize="13sp"/>
+
+                <Switch android:fontFamily="sans-serif-medium" android:id="@+id/switch_verbose_diag" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:layout_width="match_parent" android:text="@string/pref_verbose_diag_title" android:textColor="@color/text_primary" android:textSize="14sp"/>
+
+                <TextView android:layout_height="wrap_content" android:layout_marginTop="2dp" android:layout_width="match_parent" android:text="@string/pref_verbose_diag_desc" android:textColor="@color/text_secondary" android:textSize="12sp"/>
+            </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/container_bridge_actions"
                 android:layout_width="match_parent"

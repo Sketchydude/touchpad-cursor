@@ -59,6 +59,9 @@ public final class SettingsActivity extends Activity
     private TextView tvInjectionModeNote;
     private TextView tvToggleDiag;
     private TextView tvBridgeDiag;
+    private View containerDiagControls;
+    private Button btnCopyDiagLog;
+    private Switch switchVerboseDiag;
     private View containerBridgeActions;
     private Button btnCopyAdbCmd;
     private Button btnReconnectBridge;
@@ -110,7 +113,8 @@ public final class SettingsActivity extends Activity
             PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
             long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
             tvVersionBadge.setText("v" + info.versionName + " • b" + code);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Diag.log("Settings", "getPackageInfo failed for version badge", t);
         }
     }
 
@@ -154,6 +158,9 @@ public final class SettingsActivity extends Activity
         tvInjectionModeNote = findViewById(R.id.tv_injection_mode_note);
         tvToggleDiag = findViewById(R.id.tv_toggle_diag);
         tvBridgeDiag = findViewById(R.id.tv_bridge_diag);
+        containerDiagControls = findViewById(R.id.container_diag_controls);
+        btnCopyDiagLog = findViewById(R.id.btn_copy_diag_log);
+        switchVerboseDiag = findViewById(R.id.switch_verbose_diag);
         containerBridgeActions = findViewById(R.id.container_bridge_actions);
         btnCopyAdbCmd = findViewById(R.id.btn_copy_adb_cmd);
         btnReconnectBridge = findViewById(R.id.btn_reconnect_bridge);
@@ -236,6 +243,39 @@ public final class SettingsActivity extends Activity
                 }
             }
         });
+
+        if (btnCopyDiagLog != null) {
+            btnCopyDiagLog.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(
+                                "Touchpad Cursor Diagnostics", buildDiagnosticReport()));
+                        Toast.makeText(SettingsActivity.this,
+                                R.string.toast_diag_log_copied, Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        }
+
+        if (switchVerboseDiag != null) {
+            if (prefs != null) {
+                boolean verbose = prefs.isVerboseDiag();
+                Diag.setVerbose(verbose);
+                switchVerboseDiag.setChecked(verbose);
+            }
+            switchVerboseDiag.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    if (prefs != null) {
+                        prefs.setVerboseDiag(isChecked);
+                    }
+                    Diag.setVerbose(isChecked);
+                    refreshServiceAndPermissionCards();
+                }
+            });
+        }
 
         btnReconnectBridge.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -522,8 +562,12 @@ public final class SettingsActivity extends Activity
     }
 
     private void updateDiagVisibility() {
+        int vis = diagExpanded ? View.VISIBLE : View.GONE;
         if (tvBridgeDiag != null) {
-            tvBridgeDiag.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
+            tvBridgeDiag.setVisibility(vis);
+        }
+        if (containerDiagControls != null) {
+            containerDiagControls.setVisibility(vis);
         }
         if (tvToggleDiag != null) {
             tvToggleDiag.setText(diagExpanded ? R.string.diag_hide : R.string.diag_show);
@@ -556,7 +600,11 @@ public final class SettingsActivity extends Activity
 
         MouseBridgeClient.Status bridgeStatus = TouchpadAccessibilityService.getBridgeStatus();
         if (tvBridgeDiag != null) {
-            tvBridgeDiag.setText(TouchpadAccessibilityService.getDiagnosticSummary());
+            String preview = TouchpadAccessibilityService.getDiagnosticSummary()
+                    + "\nEvents: " + Diag.size() + "/" + Diag.MAX_EVENTS
+                    + (Diag.isVerbose() ? " (verbose)" : "")
+                    + "\n" + Diag.dumpTail(5);
+            tvBridgeDiag.setText(preview);
         }
         updateDiagVisibility();
 
@@ -697,5 +745,34 @@ public final class SettingsActivity extends Activity
         int p = Math.round((float) (delayMs - TouchpadPrefs.MIN_DOUBLE_TAP_CLICK_DELAY_MS)
                 / (float) TouchpadPrefs.STEP_DOUBLE_TAP_CLICK_DELAY_MS);
         return Math.max(0, Math.min(maxProgress, p));
+    }
+
+    @SuppressWarnings("deprecation")
+    private String buildDiagnosticReport() {
+        String appVer = "unknown";
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+            appVer = "v" + info.versionName + " (b" + code + ")";
+        } catch (Throwable t) {
+            Diag.log("Settings", "getPackageInfo failed", t);
+        }
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("Touchpad Cursor Diagnostic Log\n");
+        sb.append("App: ").append(appVer).append('\n');
+        sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+        sb.append("Android: ").append(Build.VERSION.RELEASE)
+                .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("Summary: ").append(TouchpadAccessibilityService.getDiagnosticSummary()).append('\n');
+        sb.append("Verbose: ").append(prefs.isVerboseDiag()).append('\n');
+        sb.append("Events: ").append(Diag.size()).append('/').append(Diag.MAX_EVENTS);
+        if (Diag.getDroppedCount() > 0) {
+            sb.append(" (dropped ").append(Diag.getDroppedCount()).append(')');
+        }
+        sb.append('\n');
+        sb.append("Daemon note: MouseBridgeDaemon runs in a separate process; daemon logs are at /data/local/tmp/touchpad-bridge.log\n");
+        sb.append("---\n");
+        sb.append(Diag.dump());
+        return sb.toString();
     }
 }

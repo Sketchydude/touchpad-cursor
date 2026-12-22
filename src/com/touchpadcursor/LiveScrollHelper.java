@@ -18,6 +18,7 @@ import java.util.List;
 public final class LiveScrollHelper {
 
     private static final int MAX_DEPTH = 40;
+    private static volatile boolean performActionErrLogged = false;
 
     private final Rect tmpRect = new Rect();
 
@@ -106,10 +107,17 @@ public final class LiveScrollHelper {
             }
 
             if (scrollable.performAction(primaryAction)) {
+                performActionErrLogged = false;
                 return true;
             }
-            return scrollable.performAction(fallbackAction);
-        } catch (Throwable ignored) {
+            boolean ok = scrollable.performAction(fallbackAction);
+            performActionErrLogged = false;
+            return ok;
+        } catch (Throwable t) {
+            if (!performActionErrLogged) {
+                performActionErrLogged = true;
+                Diag.log("LiveScroll", "performAction failed", t);
+            }
             return false;
         }
     }

@@ -83,6 +83,7 @@ public final class MouseBridgeDaemon {
     private static final int SESSION_SCROLL = 2;
 
     private final boolean verbose;
+    private volatile boolean writeErrLogged = false;
     private final String sessionAuthToken = BridgeAuthUtil.generateToken();
     private final AtomicInteger pendingAuthHandlers = new AtomicInteger(0);
     private final AtomicInteger activeAsyncOps = new AtomicInteger(0);
@@ -231,6 +232,7 @@ public final class MouseBridgeDaemon {
         try {
             setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
         } catch (Throwable ignored) {
+            // Optional hidden InputEvent.setDisplayId API; fall back to null on unsupported ROMs.
             setDisplayIdMethod = null;
         }
 
@@ -321,6 +323,7 @@ public final class MouseBridgeDaemon {
                     try {
                         proc.destroy();
                     } catch (Throwable ignored) {
+                        // Safe cleanup: getevent subprocess may already have exited.
                     }
                 }
             }
@@ -402,6 +405,7 @@ public final class MouseBridgeDaemon {
                     try {
                         client.close();
                     } catch (Throwable ignored) {
+                        // Safe cleanup: dropping excess pending client socket.
                     }
                     continue;
                 }
@@ -425,6 +429,7 @@ public final class MouseBridgeDaemon {
                 try {
                     server.close();
                 } catch (Throwable ignored) {
+                    // Safe cleanup: server socket shutdown.
                 }
             }
         }
@@ -490,6 +495,7 @@ public final class MouseBridgeDaemon {
                     try {
                         proc.destroy();
                     } catch (Throwable ignored) {
+                        // Safe cleanup: auth-broadcast subprocess may already have exited.
                     }
                 }
             }
@@ -569,6 +575,7 @@ public final class MouseBridgeDaemon {
                 try {
                     previousSocket.close();
                 } catch (Throwable ignored) {
+                    // Safe cleanup: closing superseded client socket.
                 }
             }
 
@@ -586,7 +593,10 @@ public final class MouseBridgeDaemon {
                     sendClientLine(reply);
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            if (running) {
+                System.err.println("Client handler error: " + t.getClass().getSimpleName());
+            }
         } finally {
             if (pendingSlotHeld) {
                 pendingAuthHandlers.decrementAndGet();
@@ -616,7 +626,12 @@ public final class MouseBridgeDaemon {
                 activeClientOut.write(line);
                 activeClientOut.write('\n');
                 activeClientOut.flush();
-            } catch (Throwable ignored) {
+                writeErrLogged = false;
+            } catch (Throwable t) {
+                if (running && !writeErrLogged) {
+                    writeErrLogged = true;
+                    System.err.println("Client write failed: " + t.getClass().getSimpleName());
+                }
             }
         }
     }
@@ -661,7 +676,10 @@ public final class MouseBridgeDaemon {
                     public void run() {
                         try {
                             injectTouchClick(x, y, 600L);
-                        } catch (Throwable ignored) {
+                        } catch (Throwable t) {
+                            System.err.println(verbose
+                                    ? ("Async injectTouchClick failed x=" + x + " y=" + y + ": " + t)
+                                    : ("Async injectTouchClick failed: " + t.getClass().getSimpleName()));
                         } finally {
                             activeAsyncOps.decrementAndGet();
                         }
@@ -1153,6 +1171,7 @@ public final class MouseBridgeDaemon {
             try {
                 setDisplayIdMethod.invoke(event, DEFAULT_DISPLAY_ID);
             } catch (Throwable ignored) {
+                // Hot inject path: optional display-id override is best-effort; avoid per-event spam.
             }
         }
         try {

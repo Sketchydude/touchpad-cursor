@@ -46,6 +46,7 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
     private boolean attached = false;
     private boolean pausedOrHidden = false;
     private boolean emergencyUntouchable = false;
+    private boolean panelLayoutErrLogged = false;
 
     private GeometryState.SplitLayout currentLayout;
     private long lastHoleUpdateUptimeMs = 0L;
@@ -89,6 +90,10 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
             lastHoleUpdateUptimeMs = SystemClock.uptimeMillis();
             return true;
         } catch (Throwable t) {
+            String msg = Diag.isVerbose()
+                    ? "attach failed holeX=" + initialHoleX + " holeY=" + initialHoleY
+                    : "attach failed";
+            Diag.log("SplitOverlay", msg, t);
             detach();
             return false;
         }
@@ -102,6 +107,7 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
                 try {
                     windowManager.removeViewImmediate(panels[i]);
                 } catch (Throwable ignored) {
+                    // Safe during teardown: panel view or window token may already be detached.
                 }
                 panels[i] = null;
             }
@@ -387,6 +393,7 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
                 | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                boolean anyFailed = false;
 
         for (int i = 0; i < PANEL_COUNT; i++) {
             TouchpadOverlayView v = panels[i];
@@ -420,8 +427,20 @@ public final class SplitTouchpadOverlay implements TouchpadOverlayView.PanelTouc
             }
             try {
                 windowManager.updateViewLayout(v, lp);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                anyFailed = true;
+                if (!panelLayoutErrLogged) {
+                    panelLayoutErrLogged = true;
+                    String msg = Diag.isVerbose()
+                            ? "panel " + i + " updateViewLayout failed x=" + lp.x + " y=" + lp.y
+                                    + " w=" + lp.width + " h=" + lp.height
+                            : "panel " + i + " updateViewLayout failed";
+                    Diag.log("SplitOverlay", msg, t);
+                }
             }
+        }
+        if (!anyFailed) {
+            panelLayoutErrLogged = false;
         }
     }
 

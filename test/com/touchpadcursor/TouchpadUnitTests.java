@@ -204,6 +204,7 @@ public final class TouchpadUnitTests {
     private static int passed = 0;
 
     public static void main(String[] args) {
+        testDiagRingBuffer();
         testSplitHoleLayoutCenterEdgesAndMargins();
         testZeroCursorJumpOnTouchSlopAndSpikeRejection();
         testSingleHoldHasZeroClickDelayRegardlessOfSlider();
@@ -1078,6 +1079,77 @@ public final class TouchpadUnitTests {
         buf[typeOff + 6] = (byte) ((value >>> 16) & 0xFF);
         buf[typeOff + 7] = (byte) ((value >>> 24) & 0xFF);
         return tracker.processRawRecord(buf, 0, recSize);
+    }
+
+    private static void testDiagRingBuffer() {
+        Diag.clear();
+        Diag.setVerbose(false);
+        try {
+            assertEq(0, Diag.size(), "initial Diag size");
+            assertTrue(!Diag.isVerbose(), "verbose defaults to false");
+
+            // Verbose events must be dropped while verbose mode is off
+            Diag.verbose("Test", "secret x=123 y=456");
+            assertEq(0, Diag.size(), "verbose suppressed when disabled");
+
+            Diag.setVerbose(true);
+            Diag.verbose("Test", "visible x=10 y=20");
+            assertEq(1, Diag.size(), "verbose recorded when enabled");
+            assertTrue(Diag.dump().contains("visible x=10 y=20"), "verbose entry present");
+
+            // Nulls, control chars, and long fields are sanitized safely
+            Diag.clear();
+            Diag.log("Tag\n1", "line1\nline2\t" + "a".repeat(350), new IllegalStateException((String) null));
+            String sanitized = Diag.dump();
+            assertEq(1, sanitized.split("\n").length, "single-line sanitized event");
+            assertTrue(sanitized.contains("IllegalStateException"), "exception class recorded");
+            assertTrue(sanitized.contains("..."), "oversized message truncated");
+
+            // Ring buffer wrap-around at MAX_EVENTS
+            Diag.clear();
+            int total = Diag.MAX_EVENTS + 15;
+            for (int i = 0; i < total; i++) {
+                Diag.log("Ring", "evt-" + i);
+            }
+            assertEq(Diag.MAX_EVENTS, Diag.size(), "ring capped at MAX_EVENTS");
+            assertEq(15, Diag.getDroppedCount(), "evicted count tracked");
+            String dumped = Diag.dump();
+            assertTrue(!dumped.contains("evt-0"), "oldest event evicted");
+            assertTrue(dumped.contains("evt-15"), "first retained event present");
+            assertTrue(dumped.contains("evt-" + (total - 1)), "newest event present");
+            assertTrue(dumped.contains("15 older event(s) evicted"), "eviction marker present");
+
+            // Concurrent writes remain bounded and thread-safe
+            Diag.clear();
+            Thread[] workers = new Thread[4];
+            for (int w = 0; w < workers.length; w++) {
+                final int workerId = w;
+                workers[w] = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        for (int i = 0; i < 100; i++) {
+                            Diag.log("T" + workerId, "m-" + i);
+                        }
+                    }
+                });
+                workers[w].start();
+            }
+            for (Thread worker : workers) {
+                try {
+                    worker.join();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted waiting for worker thread", ie);
+                }
+            }
+            assertEq(Diag.MAX_EVENTS, Diag.size(), "concurrent writes stay bounded");
+            assertEq(200, Diag.getDroppedCount(), "concurrent eviction count exact");
+
+            pass("Diag ring buffer (privacy gating, sanitization, wrap-around, concurrency)");
+        } finally {
+            Diag.setVerbose(false);
+            Diag.clear();
+        }
     }
 
     private static void pass(String name) {

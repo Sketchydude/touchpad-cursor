@@ -76,6 +76,7 @@ public final class MouseBridgeClient {
     private volatile Status status = Status.DISCONNECTED;
     private volatile String statusDetail = "";
     private volatile boolean stopped = false;
+    private volatile boolean cursorPostErrLogged = false;
 
     private Thread workerThread;
     private volatile Socket socket;
@@ -203,6 +204,7 @@ public final class MouseBridgeClient {
         }
         this.status = next;
         this.statusDetail = safeDetail;
+        Diag.info("BridgeClient", "status=" + next.name());
         if (callback != null) {
             mainHandler.post(new Runnable() {
                 @Override
@@ -229,19 +231,31 @@ public final class MouseBridgeClient {
         if (line.startsWith("P ")) {
             String[] parts = line.split(" ");
             if (parts.length >= 3) {
+                float px = Float.NaN;
+                float py = Float.NaN;
                 try {
                     final float x = Float.parseFloat(parts[1]);
                     final float y = Float.parseFloat(parts[2]);
                     if (!Float.isFinite(x) || !Float.isFinite(y)) {
                         return;
                     }
+                    px = x;
+                    py = y;
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             callback.onRemoteCursorMoved(x, y);
                         }
                     });
-                } catch (Throwable ignored) {
+                    cursorPostErrLogged = false;
+                } catch (Throwable t) {
+                    if (!stopped && !cursorPostErrLogged) {
+                        cursorPostErrLogged = true;
+                        String msg = (Diag.isVerbose() && Float.isFinite(px) && Float.isFinite(py))
+                                ? "handle P failed x=" + px + " y=" + py
+                                : "handle P failed";
+                        Diag.log("BridgeClient", msg, t);
+                    }
                 }
             }
             return;
@@ -249,19 +263,29 @@ public final class MouseBridgeClient {
         if (line.startsWith("E ")) {
             String[] parts = line.split(" ");
             if (parts.length >= 3) {
+                float ex = Float.NaN;
+                float ey = Float.NaN;
                 try {
                     final float x = Float.parseFloat(parts[1]);
                     final float y = Float.parseFloat(parts[2]);
                     if (!Float.isFinite(x) || !Float.isFinite(y)) {
                         return;
                     }
+                    ex = x;
+                    ey = y;
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             callback.onRemoteDragEnded(x, y);
                         }
                     });
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    if (!stopped) {
+                        String msg = (Diag.isVerbose() && Float.isFinite(ex) && Float.isFinite(ey))
+                                ? "handle E failed x=" + ex + " y=" + ey
+                                : "handle E failed";
+                        Diag.log("BridgeClient", msg, t);
+                    }
                 }
             }
         }
@@ -274,6 +298,7 @@ public final class MouseBridgeClient {
             try {
                 s.close();
             } catch (Throwable ignored) {
+                // Safe cleanup: socket may already be closed or reset by the daemon.
             }
         }
     }
@@ -415,7 +440,10 @@ public final class MouseBridgeClient {
                                     in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES)) != null) {
                                 handleIncomingLine(line.trim());
                             }
-                        } catch (Throwable ignored) {
+                        } catch (Throwable t) {
+                            if (!stopped) {
+                                Diag.log("BridgeClient", "reader loop error", t);
+                            }
                         } finally {
                             if (!stopped) {
                                 closeSocketQuietly();
@@ -433,7 +461,10 @@ public final class MouseBridgeClient {
                     out.write('\n');
                     out.flush();
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                if (!stopped) {
+                    Diag.log("BridgeClient", "writer/connect error", t);
+                }
                 if (!stopped
                         && status != Status.SECURITY_BLOCKED
                         && status != Status.OUTDATED_DAEMON

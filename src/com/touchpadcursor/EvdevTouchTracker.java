@@ -488,6 +488,7 @@ public final class EvdevTouchTracker {
         try {
             return Integer.parseInt(s);
         } catch (Throwable t) {
+            // Expected fallback on malformed or non-numeric token.
             return fallback;
         }
     }

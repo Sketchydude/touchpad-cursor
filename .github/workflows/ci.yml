@@ -47,6 +47,7 @@ jobs:
             src/com/touchpadcursor/EvdevTouchTracker.java \
             src/com/touchpadcursor/LandscapeAutoController.java \
             src/com/touchpadcursor/BridgeAuthUtil.java \
+            src/com/touchpadcursor/Diag.java \
             test/com/touchpadcursor/TouchpadUnitTests.java
           java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.TouchpadUnitTests
 

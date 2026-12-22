@@ -70,6 +70,9 @@ public final class TouchpadAccessibilityService extends AccessibilityService
 
     private final LandscapeAutoController landscapeController = new LandscapeAutoController();
     private boolean updatingPrefsInternally = false;
+    private boolean cursorLayoutErrLogged = false;
+    private boolean keyboardErrLogged = false;
+    private boolean rotationErrLogged = false;
 
     private final class OrientationReevalRunnable implements Runnable {
         @Override
@@ -284,6 +287,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             try {
                 displayManager.unregisterDisplayListener(displayListener);
             } catch (Throwable ignored) {
+                // Safe during teardown: listener may already be unregistered or uninitialized.
             }
         }
         if (gestureEngine != null) {
@@ -383,6 +387,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         if (prefs == null) {
             return;
         }
+        Diag.setVerbose(prefs.isVerboseDiag());
         if (gestureEngine != null) {
             gestureEngine.setSensitivity(prefs.getSensitivity());
             gestureEngine.setScrollSpeed(prefs.getScrollSpeed());
@@ -561,7 +566,15 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             cursorParams.height = geometry.getScreenHeight();
             try {
                 windowManager.updateViewLayout(cursorView, cursorParams);
-            } catch (Throwable ignored) {
+                cursorLayoutErrLogged = false;
+            } catch (Throwable t) {
+                if (!cursorLayoutErrLogged) {
+                    cursorLayoutErrLogged = true;
+                    String msg = Diag.isVerbose()
+                            ? "cursor updateViewLayout failed " + cursorParams.width + "x" + cursorParams.height
+                            : "cursor updateViewLayout failed";
+                    Diag.log("Service", msg, t);
+                }
             }
             cursorView.setCursorPosition(geometry.getCursorScreenX(), geometry.getCursorScreenY());
         }
@@ -618,6 +631,10 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             gestureInjector.updateBridgeStatus(
                     bridgeClient != null ? bridgeClient.getStatus() : MouseBridgeClient.Status.DISCONNECTED);
         } catch (Throwable t) {
+            String msg = Diag.isVerbose()
+                    ? "attachOverlays failed " + cursorParams.width + "x" + cursorParams.height
+                    : "attachOverlays failed";
+            Diag.log("Service", msg, t);
             detachOverlays();
         }
     }
@@ -627,6 +644,7 @@ public final class TouchpadAccessibilityService extends AccessibilityService
             try {
                 windowManager.removeViewImmediate(cursorView);
             } catch (Throwable ignored) {
+                // Safe during teardown: view or window token may already be detached by WindowManager.
             }
         }
         cursorView = null;
@@ -671,7 +689,12 @@ public final class TouchpadAccessibilityService extends AccessibilityService
                     }
                 }
             }
-        } catch (Throwable ignored) {
+            keyboardErrLogged = false;
+        } catch (Throwable t) {
+            if (!keyboardErrLogged) {
+                keyboardErrLogged = true;
+                Diag.log("Service", "getWindows failed during IME check", t);
+            }
         }
 
         if (imeVisible != pausedByKeyboard) {
@@ -848,9 +871,15 @@ public final class TouchpadAccessibilityService extends AccessibilityService
         if (windowManager == null) {
             return 0;
         }
-        try {
-            return windowManager.getDefaultDisplay().getRotation();
-        } catch (Throwable ignored) {
+       try {
+            int rot = windowManager.getDefaultDisplay().getRotation();
+            rotationErrLogged = false;
+            return rot;
+        } catch (Throwable t) {
+            if (!rotationErrLogged) {
+                rotationErrLogged = true;
+                Diag.log("Service", "getDisplayRotation failed", t);
+            }
             return 0;
         }
     }

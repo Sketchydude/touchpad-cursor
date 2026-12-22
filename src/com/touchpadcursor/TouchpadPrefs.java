@@ -25,6 +25,7 @@ public final class TouchpadPrefs {
     public static final String KEY_DOUBLE_TAP_CLICK_DELAY_MS = "pref_double_tap_click_delay_ms";
     public static final String KEY_INJECTION_MODE_CACHE = "pref_injection_mode_cache";
     public static final String KEY_BRIDGE_AUTH_TOKEN = "pref_bridge_auth_token";
+    public static final String KEY_VERBOSE_DIAG = "pref_verbose_diag";
 
     public static final String RIGHT_CLICK_TWO_FINGERS = "two_fingers";
     public static final String RIGHT_CLICK_LONG_PRESS = "long_press";
@@ -221,6 +222,14 @@ public final class TouchpadPrefs {
             return;
         }
         prefs.edit().putString(KEY_BRIDGE_AUTH_TOKEN, token).commit();
+    }
+    
+    public boolean isVerboseDiag() {
+        return prefs.getBoolean(KEY_VERBOSE_DIAG, false);
+    }
+
+    public void setVerboseDiag(boolean enabled) {
+        prefs.edit().putBoolean(KEY_VERBOSE_DIAG, enabled).apply();
     }
 
     private static float clampFloat(float v, float min, float max) {

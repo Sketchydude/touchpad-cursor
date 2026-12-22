@@ -88,6 +88,11 @@
     <string name="diag_show">Detalles técnicos ▾</string>
     <string name="diag_hide">Ocultar detalles ▴</string>
 
+    <string name="btn_copy_diag_log">Copiar registro</string>
+    <string name="toast_diag_log_copied">Registro de diagnóstico copiado al portapapeles</string>
+    <string name="pref_verbose_diag_title">Diagnóstico detallado</string>
+    <string name="pref_verbose_diag_desc">Incluir coordenadas y detalles de diseño en el registro local (desactivado por defecto)</string>
+
     <string name="badge_v5">V5 • 120 FPS</string>
     <string name="badge_partial">V5</string>
     <string name="badge_update">Actualizar</string>
