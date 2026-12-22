@@ -6,7 +6,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Sketchydude/touchpad-cursor)](https://github.com/Sketchydude/touchpad-cursor/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Native Android application (**100% pure Java 11**, **zero third-party libraries**, **no Gradle**, **no JNI**, **no root**) that turns the inner area of your phone's screen into a laptop-style touchpad controlling a floating cursor — featuring **120 FPS simultaneous live dragging** and **continuous pixel-exact 2-finger scrolling**.
+Native Android application (**100% pure Java 11**, **zero third-party libraries**, **no Gradle**, **no JNI**, **no root**) that turns the inner area of your phone's screen into a laptop-style touchpad controlling a floating cursor — featuring **simultaneous live dragging up to the display's refresh rate** and **continuous pixel-exact 2-finger scrolling**.
 
 Screen edges remain untouched so Android's system navigation gestures always keep working.
 
@@ -18,24 +18,24 @@ Screen edges remain untouched so Android's system navigation gestures always kee
 
 ## Screenshots
 
-| Dark Mode (Evdev V5 active) | Light Mode (DayNight) | Appearance & Gesture Chips |
-| :---: | :---: | :---: |
+|                                          Dark Mode (Evdev V5 active)                                           |                                     Light Mode (DayNight)                                     |                                                 Appearance & Gesture Chips                                                 |
+| :------------------------------------------------------------------------------------------------------------: | :-------------------------------------------------------------------------------------------: | :------------------------------------------------------------------------------------------------------------------------: |
 | <img src="docs/screenshots/ui-dark-home.png" alt="Dark Mode with Evdev V5 authenticated status" width="240" /> | <img src="docs/screenshots/ui-light-home.png" alt="Light Mode Settings screen" width="240" /> | <img src="docs/screenshots/ui-dark-gestures.png" alt="Appearance settings and structured gesture reference" width="240" /> |
 
 ---
 
 ## Gesture Map
 
-| Gesture | Action | Details |
-|---|---|---|
-| **1 finger, move** | Move cursor | Configurable sensitivity (`0.3×–5.0×`, default `1.6×`) |
-| **1 finger, short tap** | Left click | Release `< 320 ms`, movement `< 14 dp` |
-| **2 consecutive taps** | Double-click | Second tap within `320 ms`, locked on cursor position |
-| **Double-tap & hold on 2nd** *(default)* | **Live simultaneous drag** | Hold `160 ms` on 2nd tap; cursor switches to 4-way cross + translucent halo; configurable click delay (`0–350 ms`, default `180 ms`) prevents pre-clicking before drag |
-| **Touch & hold 1 finger** *(optional)* | **Live simultaneous drag** | Hold `300 ms` stationary (`≤ 12 dp`), with instant `0 ms` clicks |
-| **2 fingers (vertical or horizontal)** | **120 FPS live scrolling** | Speed regulator (`0.2×–3.0×`) and optional inverted scroll |
-| **2 stationary fingers** *(or long press)* | Right click / context menu | `< 320 ms` without movement (configurable in Settings) |
-| **3 fingers tap** | Disable touchpad mode | Duration `< 450 ms`, movement `< 20 dp` |
+| Gesture                                    | Action                                              | Details                                                                                                                                                                |
+| ------------------------------------------ | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1 finger, move**                         | Move cursor                                         | Configurable sensitivity (`0.3×–5.0×`, default `1.6×`)                                                                                                                 |
+| **1 finger, short tap**                    | Left click                                          | Release `< 320 ms`, movement `< 14 dp`                                                                                                                                 |
+| **2 consecutive taps**                     | Double-click                                        | Second tap within `320 ms`, locked on cursor position                                                                                                                  |
+| **Double-tap & hold on 2nd** _(default)_   | **Live simultaneous drag**                          | Hold `160 ms` on 2nd tap; cursor switches to 4-way cross + translucent halo; configurable click delay (`0–350 ms`, default `180 ms`) prevents pre-clicking before drag |
+| **Touch & hold 1 finger** _(optional)_     | **Live simultaneous drag**                          | Hold `300 ms` stationary (`≤ 12 dp`), with instant `0 ms` clicks                                                                                                       |
+| **2 fingers (vertical or horizontal)**     | **live scrolling up to the display's refresh rate** | Speed regulator (`0.2×–3.0×`) and optional inverted scroll                                                                                                             |
+| **2 stationary fingers** _(or long press)_ | Right click / context menu                          | `< 320 ms` without movement (configurable in Settings)                                                                                                                 |
+| **3 fingers tap**                          | Disable touchpad mode                               | Duration `< 450 ms`, movement `< 20 dp`                                                                                                                                |
 
 ### Additional Features
 
@@ -50,39 +50,40 @@ Screen edges remain untouched so Android's system navigation gestures always kee
 ## Download & Installation
 
 Touchpad Cursor works in **two modes**:
+
 1. **Standard Mode (No PC / No ADB needed):** clicks, double-clicks, right-click, 3-finger deactivate, and fallback scrolling work right after installing the APK and enabling Accessibility.
-2. **Evdev Real-Time V5 Mode (Optional, 1 ADB command, no root):** unlocks **120 FPS simultaneous live drag** and **continuous pixel-exact 2-finger scrolling** that survive unplugging USB until the phone reboots.
+2. **Evdev Real-Time V5 Mode (Optional, 1 ADB command, no root):** unlocks **simultaneous live drag up to the display's refresh rate** and **continuous pixel-exact 2-finger scrolling** that survive unplugging USB until the phone reboots.
 
 ### Option A — Standard Android (Pixel, Samsung, Motorola, AOSP)
 
-1. Download the latest `touchpad-cursor-vX.Y.Z-bN.apk` from [**GitHub Releases**](https://github.com/Sketchydude/touchpad-cursor/releases/latest) *(optionally verify its checksum against `SHA256SUMS.txt`)*.
+1. Download the latest `touchpad-cursor-vX.Y.Z-bN.apk` from [**GitHub Releases**](https://github.com/Sketchydude/touchpad-cursor/releases/latest) _(optionally verify its checksum against `SHA256SUMS.txt`)_.
 2. Install the APK directly on your phone — **or** via ADB from a PC ([Download Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)):
    ```bash
    adb install -r -g touchpad-cursor-vX.Y.Z-bN.apk
    ```
-3. On **Android 13+**, if the Accessibility toggle is greyed out by *Restricted settings*:
-   - Go to **Settings → Apps → Touchpad Cursor → ⋮ (top right) → Allow restricted settings** *(or run `adb shell appops set com.touchpadcursor ACCESS_RESTRICTED_SETTINGS allow`)*.
+3. On **Android 13+**, if the Accessibility toggle is greyed out by _Restricted settings_:
+   - Go to **Settings → Apps → Touchpad Cursor → ⋮ (top right) → Allow restricted settings** _(or run `adb shell appops set com.touchpadcursor ACCESS_RESTRICTED_SETTINGS allow`)_.
 4. Enable **Touchpad Cursor** in **Settings → Accessibility**.
-5. *(Optional, for 120 FPS live drag & scroll)* Start the **Evdev Real-Time V5 Engine** below.
+5. _(Optional, for live drag & scroll up to the display's refresh rate)_ Start the **Evdev Real-Time V5 Engine** below.
 
 ### Option B — Xiaomi / HyperOS
 
 Xiaomi / HyperOS enforces extra installation and injection guards. Follow this exact order before installing via ADB:
 
-1. **Enable Developer options** (*Settings → About phone → tap OS version repeatedly*).
+1. **Enable Developer options** (_Settings → About phone → tap OS version repeatedly_).
 2. In **Settings → Additional settings → Developer options**, enable:
    - **USB debugging**
-   - **Install via USB** *(avoids `INSTALL_FAILED_USER_RESTRICTED`)*
-   - **USB debugging (Security settings)** *(required on HyperOS to permit input injection by the daemon — same toggle required by `scrcpy`)*
+   - **Install via USB** _(avoids `INSTALL_FAILED_USER_RESTRICTED`)_
+   - **USB debugging (Security settings)** _(required on HyperOS to permit input injection by the daemon — same toggle required by `scrcpy`)_
 3. **Disable System Optimization (before installing via ADB):**
    - Scroll to the bottom of **Developer options**.
-   - Repeatedly tap **Reset to default values** several times until the hidden toggle **Turn on system optimization** *(MIUI optimization)* appears.
+   - Repeatedly tap **Reset to default values** several times until the hidden toggle **Turn on system optimization** _(MIUI optimization)_ appears.
    - **Turn it OFF**.
 4. **Install (or update) the APK via ADB:**
    ```bash
    adb install -r -g touchpad-cursor-vX.Y.Z-bN.apk
    ```
-   *(After updating, HyperOS may turn off the accessibility switch — simply re-enable it in step 5.)*
+   _(After updating, HyperOS may turn off the accessibility switch — simply re-enable it in step 5.)_
 5. Open **Settings → Accessibility → Downloaded apps** and enable **Touchpad Cursor**.
 6. Start the **Evdev Real-Time V5 Engine** below.
 
@@ -143,14 +144,14 @@ Because Accessibility Services have broad capabilities on Android, every permiss
 
 ---
 
-## Architecture (Protocol V5 — *Kernel Evdev Real-Time + Mutual HMAC-SHA256*)
+## Architecture (Protocol V5 — _Kernel Evdev Real-Time + Mutual HMAC-SHA256_)
 
 1. **4-Panel Physical Hole (`SplitTouchpadOverlay`):**
    - 4 public `TYPE_ACCESSIBILITY_OVERLAY` panels (`TOP`, `BOTTOM`, `LEFT`, `RIGHT`) surround a physical `8×8 dp` hole directly under the cursor tip so injected touches pass straight through to the underlying app with zero self-click loops and zero private/hidden overlay APIs.
 2. **Evdev Real-Time V5 Daemon (`MouseBridgeDaemon` + `EvdevTouchTracker`):**
    - Pure-Java daemon bundled inside the APK, launched as `shell` (UID `2000`, no root) via `setsid app_process`.
    - Auto-detects the physical touchscreen via `getevent -p` and reads Linux `struct input_event` packets directly from `/dev/input/eventX` (below Android 14's `InputDispatcher` / `InputVerifier`).
-   - Streams clean single-pointer (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) `ACTION_DOWN → ACTION_MOVE → ACTION_UP` events at up to 120 FPS across all 4 screen rotations (`0°`, `90°`, `180°`, `270°`) with seamless edge re-anchoring.
+   - Streams clean single-pointer (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) `ACTION_DOWN → ACTION_MOVE → ACTION_UP` events at up to the display's refresh rate across all 4 screen rotations (`0°`, `90°`, `180°`, `270°`) with seamless edge re-anchoring.
 3. **Mutual HMAC-SHA256 Authentication (`BridgeAuthUtil` + `BridgeAuthReceiver`):**
    - On startup, the daemon generates a fresh 256-bit `SecureRandom` session token (never logged) and delivers it exclusively to `com.touchpadcursor/.BridgeAuthReceiver` via an explicit broadcast protected by `android.permission.DUMP` (held by `shell`/system, inaccessible to third-party apps).
    - Every TCP connection to `127.0.0.1:41973` performs a mutual HMAC-SHA256 challenge-response handshake (`CHAL <serverNonce>` → `AUTH2 <clientNonce> <clientMac>` → `OK AUTH2 <serverMac>`) verified in constant time (`MessageDigest.isEqual`). The raw token never crosses the socket, rogue local servers on port `41973` are rejected, and all socket line reads enforce a hard `256-byte` limit against OOM DoS attacks.
@@ -179,10 +180,12 @@ Versions are managed centrally in [`version.properties`](version.properties):
 Signed APKs are written to `dist/` (`dist/touchpad-cursor-vX.Y.Z-bN.apk` + `dist/touchpad-cursor-latest.apk`).
 
 > **Public Release Signing:** never commit private keys (`keystore/` is gitignored). Sign public releases with your own dedicated keystore stored outside the repository:
+>
 > ```bash
 > KEYSTORE_FILE=/secure/path/release.jks KEY_ALIAS=my_key KEY_PASS='strong_passphrase' ./build.sh
 > sha256sum dist/touchpad-cursor-v*.apk > dist/SHA256SUMS.txt
 > ```
+>
 > Keep a safe backup of your release keystore — it is required for all future updates.
 
 ### Running the Unit Tests (29 tests, pure Java)
