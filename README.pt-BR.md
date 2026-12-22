@@ -6,7 +6,7 @@
 [![Última Release](https://img.shields.io/github/v/release/Sketchydude/touchpad-cursor)](https://github.com/Sketchydude/touchpad-cursor/releases/latest)
 [![Licença: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Aplicativo Android nativo (**100% Java 11 puro**, **zero dependências externas**, **sem Gradle**, **sem JNI**, **sem root**) que transforma a área interna da tela do próprio celular em um touchpad estilo notebook para controlar um cursor flutuante — com **arraste 100% simultâneo ao vivo em 120 FPS** e **rolagem pixel-a-pixel contínua com 2 dedos**.
+Aplicativo Android nativo (**100% Java 11 puro**, **zero dependências externas**, **sem Gradle**, **sem JNI**, **sem root**) que transforma a área interna da tela do próprio celular em um touchpad estilo notebook para controlar um cursor flutuante — com **arraste 100% simultâneo ao vivo até a taxa de atualização da tela** e **rolagem pixel-a-pixel contínua com 2 dedos**.
 
 As margens da tela permanecem sempre livres para que os gestos de navegação do sistema continuem funcionando normalmente.
 
@@ -33,7 +33,7 @@ As margens da tela permanecem sempre livres para que os gestos de navegação do
 | **2 toques seguidos** | Clique duplo | Segundo toque dentro de `320 ms`, travado na posição do cursor |
 | **Tocar 2× e segurar na 2ª** *(padrão)* | **Arraste simultâneo ao vivo** | Segura `160 ms` na 2ª batida; cursor muda para cruz de 4 pontas sobre halo translúcido; atraso do clique configurável (`0–350 ms`, padrão `180 ms`) evita clique antes de arrastar |
 | **Segurar 1 dedo parado** *(opcional)* | **Arraste simultâneo ao vivo** | `300 ms` parado (`≤ 12 dp`), com clique instantâneo (`0 ms`) |
-| **2 dedos (vertical ou horizontal)** | **Rolagem simultânea 120 FPS** | Regulador de velocidade (`0.2×–3.0×`) e opção de inverter rolagem |
+| **2 dedos (vertical ou horizontal)** | **Rolagem simultânea até a taxa de atualização da tela** | Regulador de velocidade (`0.2×–3.0×`) e opção de inverter rolagem |
 | **2 dedos parados** *(ou pressão longa)* | Clique direito / menu de contexto | `< 320 ms` sem movimento (configurável em Ajustes) |
 | **3 dedos** | Desativa o modo touchpad | Duração `< 450 ms`, deslocamento `< 20 dp` |
 
@@ -51,7 +51,7 @@ As margens da tela permanecem sempre livres para que os gestos de navegação do
 
 O Touchpad Cursor funciona em **dois modos**:
 1. **Modo Padrão (Sem PC / Sem ADB):** cliques, clique duplo, clique direito, desativar com 3 dedos e rolagem de fallback funcionam logo após instalar o APK e ativar a Acessibilidade.
-2. **Motor Evdev Real-Time V5 (Opcional, 1 comando ADB, sem root):** libera **arraste simultâneo ao vivo em 120 FPS** e **rolagem pixel-a-pixel contínua com 2 dedos**, continuando ativo após desconectar o cabo USB até o aparelho reiniciar.
+2. **Motor Evdev Real-Time V5 (Opcional, 1 comando ADB, sem root):** libera **arraste simultâneo ao vivo até a taxa de atualização da tela** e **rolagem pixel-a-pixel contínua com 2 dedos**, continuando ativo após desconectar o cabo USB até o aparelho reiniciar.
 
 ### Opção A — Android Padrão (Pixel, Samsung, Motorola, AOSP)
 
@@ -63,7 +63,7 @@ O Touchpad Cursor funciona em **dois modos**:
 3. No **Android 13+**, se a chave de Acessibilidade ficar bloqueada por *Configurações restritas*:
    - Vá em **Configurações → Apps → Touchpad Cursor → ⋮ (canto superior direito) → Permitir configurações restritas** *(ou execute `adb shell appops set com.touchpadcursor ACCESS_RESTRICTED_SETTINGS allow`)*.
 4. Ative **Touchpad Cursor** em **Configurações → Acessibilidade**.
-5. *(Opcional, para arraste e rolagem 120 FPS)* Inicie o **Motor Evdev Real-Time V5** abaixo.
+5. *(Opcional, para arraste e rolagem até a taxa de atualização da tela)* Inicie o **Motor Evdev Real-Time V5** abaixo.
 
 ### Opção B — Xiaomi / HyperOS
 
@@ -150,7 +150,7 @@ Como serviços de Acessibilidade têm alto privilégio no Android, cada permiss�
 2. **Motor Evdev Real-Time V5 (`MouseBridgeDaemon` + `EvdevTouchTracker`):**
    - Daemon Java puro embutido no próprio APK, executado como usuário `shell` (UID `2000`, sem root) via `setsid app_process`.
    - Descobre a tela sensível ao toque via `getevent -p` e lê pacotes binários `struct input_event` diretamente de `/dev/input/eventX` (abaixo do `InputDispatcher` e do `InputVerifier` do Android 14).
-   - Injeta fluxos limpos de ponteiro único (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) a até 120 FPS em todas as 4 rotações (`0°`, `90°`, `180°`, `270°`) com re-ancoragem infinita nas bordas.
+   - Injeta fluxos limpos de ponteiro único (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) até a taxa de atualização da tela em todas as 4 rotações (`0°`, `90°`, `180°`, `270°`) com re-ancoragem infinita nas bordas.
 3. **Autenticação Mútua HMAC-SHA256 (`BridgeAuthUtil` + `BridgeAuthReceiver`):**
    - Ao iniciar, o daemon gera um token aleatório de **256 bits** (`SecureRandom`, nunca impresso em logs) e o entrega exclusivamente ao `com.touchpadcursor/.BridgeAuthReceiver` via broadcast explícito protegido por `android.permission.DUMP` (restrito ao `shell`/sistema, inacessível a apps de terceiros).
    - Toda conexão TCP em `127.0.0.1:41973` executa desafio-resposta mútuo `HMAC-SHA256` (`CHAL <serverNonce>` → `AUTH2 <clientNonce> <clientMac>` → `OK AUTH2 <serverMac>`) verificado em tempo constante (`MessageDigest.isEqual`). O token cru nunca trafega pelo socket, servidores falsos na porta `41973` são rejeitados e toda leitura de linha tem limite rígido de `256 bytes` contra ataques DoS de memória.
