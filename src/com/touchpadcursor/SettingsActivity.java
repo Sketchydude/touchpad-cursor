@@ -122,8 +122,9 @@ public final class SettingsActivity extends Activity
         super.onResume();
         TouchpadAccessibilityService.setStatusListener(this);
         prefs.raw().registerOnSharedPreferenceChangeListener(this);
-        if (TouchpadAccessibilityService.isServiceRunning()
-                && TouchpadAccessibilityService.getBridgeStatus() != MouseBridgeClient.Status.CONNECTED) {
+        if (SettingsUiModel.shouldAutoReconnectOnResume(
+                TouchpadAccessibilityService.isServiceRunning(),
+                TouchpadAccessibilityService.getBridgeStatus())) {
             TouchpadAccessibilityService.requestBridgeReconnect();
         }
         syncUiFromPrefs();
@@ -330,7 +331,7 @@ public final class SettingsActivity extends Activity
         seekSensitivity.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                float value = progressToSensitivity(progress);
+                float value = SettingsUiModel.progressToSensitivity(progress);
                 tvSensitivityValue.setText(String.format(Locale.US, "%.1fx", value));
                 if (fromUser && !bindingUi) {
                     prefs.setSensitivity(value);
@@ -349,7 +350,7 @@ public final class SettingsActivity extends Activity
         seekScrollSpeed.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                float value = progressToScrollSpeed(progress);
+                float value = SettingsUiModel.progressToScrollSpeed(progress);
                 tvScrollSpeedValue.setText(String.format(Locale.US, "%.1fx", value));
                 if (fromUser && !bindingUi) {
                     prefs.setScrollSpeed(value);
@@ -368,7 +369,7 @@ public final class SettingsActivity extends Activity
         seekMargin.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                int dp = TouchpadPrefs.MIN_MARGIN_DP + progress;
+                int dp = SettingsUiModel.progressToMarginDp(progress);
                 tvMarginValue.setText(dp + " dp");
                 if (fromUser && !bindingUi) {
                     prefs.setMarginDp(dp);
@@ -413,20 +414,18 @@ public final class SettingsActivity extends Activity
                 if (bindingUi) {
                     return;
                 }
-                boolean isSingleHold = (checkedId == R.id.rb_drag_single_hold);
-                if (isSingleHold) {
-                    prefs.setDragMode(TouchpadPrefs.DRAG_MODE_SINGLE_HOLD);
-                } else {
-                    prefs.setDragMode(TouchpadPrefs.DRAG_MODE_DOUBLE_TAP_HOLD);
-                }
-                updateDoubleTapDelayVisibility(!isSingleHold);
+                String dragMode = (checkedId == R.id.rb_drag_single_hold)
+                        ? TouchpadPrefs.DRAG_MODE_SINGLE_HOLD
+                        : TouchpadPrefs.DRAG_MODE_DOUBLE_TAP_HOLD;
+                prefs.setDragMode(dragMode);
+                updateDoubleTapDelayVisibility(SettingsUiModel.isDoubleTapDelayVisible(dragMode));
             }
         });
 
         seekDoubleTapDelay.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                int delayMs = progressToDoubleTapDelayMs(progress);
+                int delayMs = SettingsUiModel.progressToDoubleTapDelayMs(progress);
                 updateDoubleTapDelayLabel(delayMs);
                 if (fromUser && !bindingUi) {
                     prefs.setDoubleTapClickDelayMs(delayMs);
@@ -486,15 +485,15 @@ public final class SettingsActivity extends Activity
             switchPauseKeyboard.setChecked(prefs.isPauseOnKeyboard());
 
             float sens = prefs.getSensitivity();
-            seekSensitivity.setProgress(sensitivityToProgress(sens));
+            seekSensitivity.setProgress(SettingsUiModel.sensitivityToProgress(sens));
             tvSensitivityValue.setText(String.format(Locale.US, "%.1fx", sens));
 
             float scrollSpd = prefs.getScrollSpeed();
-            seekScrollSpeed.setProgress(scrollSpeedToProgress(scrollSpd));
+            seekScrollSpeed.setProgress(SettingsUiModel.scrollSpeedToProgress(scrollSpd));
             tvScrollSpeedValue.setText(String.format(Locale.US, "%.1fx", scrollSpd));
 
             int marginDp = prefs.getMarginDp();
-            seekMargin.setProgress(marginDp - TouchpadPrefs.MIN_MARGIN_DP);
+            seekMargin.setProgress(SettingsUiModel.marginDpToProgress(marginDp));
             tvMarginValue.setText(marginDp + " dp");
 
             switchInvertScroll.setChecked(prefs.isInvertScroll());
@@ -505,17 +504,18 @@ public final class SettingsActivity extends Activity
                 rbScrollExactGesture.setChecked(true);
             }
 
-            boolean isSingleHold = TouchpadPrefs.DRAG_MODE_SINGLE_HOLD.equals(prefs.getDragMode());
-            if (isSingleHold) {
+            String dragMode = prefs.getDragMode();
+            boolean showDoubleTapDelay = SettingsUiModel.isDoubleTapDelayVisible(dragMode);
+            if (!showDoubleTapDelay) {
                 rbDragSingleHold.setChecked(true);
             } else {
                 rbDragDoubleTapHold.setChecked(true);
             }
 
             int doubleTapDelayMs = prefs.getDoubleTapClickDelayMs();
-            seekDoubleTapDelay.setProgress(doubleTapDelayMsToProgress(doubleTapDelayMs));
+            seekDoubleTapDelay.setProgress(SettingsUiModel.doubleTapDelayMsToProgress(doubleTapDelayMs));
             updateDoubleTapDelayLabel(doubleTapDelayMs);
-            updateDoubleTapDelayVisibility(!isSingleHold);
+            updateDoubleTapDelayVisibility(showDoubleTapDelay);
 
             if (TouchpadPrefs.RIGHT_CLICK_LONG_PRESS.equals(prefs.getRightClickMode())) {
                 rbLongPress.setChecked(true);
@@ -583,56 +583,78 @@ public final class SettingsActivity extends Activity
         }
         updateDiagVisibility();
 
-        if (!running) {
-            applyEngineCardStyle(
-                    R.drawable.bg_status_info, R.drawable.ic_bolt, R.color.status_info_text,
-                    R.drawable.bg_badge_info, R.string.badge_pending);
-            tvInjectionMode.setText(R.string.injection_mode_pending);
-            tvInjectionModeNote.setText(R.string.injection_mode_split_note);
-            containerBridgeActions.setVisibility(View.VISIBLE);
-        } else if (bridgeStatus == MouseBridgeClient.Status.CONNECTED) {
-            applyEngineCardStyle(
-                    R.drawable.bg_status_ok, R.drawable.ic_check_circle, R.color.status_ok_text,
-                    R.drawable.bg_badge_ok, R.string.badge_v5);
-            tvInjectionMode.setText(R.string.injection_mode_mouse_bridge);
-            tvInjectionModeNote.setText(R.string.injection_mode_bridge_note);
-            containerBridgeActions.setVisibility(View.GONE);
-        } else if (bridgeStatus == MouseBridgeClient.Status.CONNECTED_NO_EVDEV) {
-            applyEngineCardStyle(
-                    R.drawable.bg_status_warn, R.drawable.ic_warning, R.color.status_warn_text,
-                    R.drawable.bg_badge_warn, R.string.badge_partial);
-            tvInjectionMode.setText(R.string.injection_mode_bridge_no_evdev);
-            tvInjectionModeNote.setText(R.string.injection_mode_no_evdev_note);
-            containerBridgeActions.setVisibility(View.VISIBLE);
-        } else if (bridgeStatus == MouseBridgeClient.Status.OUTDATED_DAEMON) {
-            applyEngineCardStyle(
-                    R.drawable.bg_status_warn, R.drawable.ic_warning, R.color.status_warn_text,
-                    R.drawable.bg_badge_warn, R.string.badge_update);
-            tvInjectionMode.setText(R.string.injection_mode_bridge_outdated);
-            tvInjectionModeNote.setText(R.string.injection_mode_outdated_note);
-            containerBridgeActions.setVisibility(View.VISIBLE);
-        } else if (bridgeStatus == MouseBridgeClient.Status.AUTH_FAILED) {
-            applyEngineCardStyle(
-                    R.drawable.bg_status_warn, R.drawable.ic_warning, R.color.status_warn_text,
-                    R.drawable.bg_badge_warn, R.string.badge_auth);
-            tvInjectionMode.setText(R.string.injection_mode_bridge_auth_failed);
-            tvInjectionModeNote.setText(R.string.injection_mode_auth_failed_note);
-            containerBridgeActions.setVisibility(View.VISIBLE);
-        } else if (bridgeStatus == MouseBridgeClient.Status.SECURITY_BLOCKED) {
-            applyEngineCardStyle(
-                    R.drawable.bg_status_warn, R.drawable.ic_warning, R.color.status_warn_text,
-                    R.drawable.bg_badge_warn, R.string.badge_blocked);
-            tvInjectionMode.setText(R.string.injection_mode_bridge_security);
-            tvInjectionModeNote.setText(R.string.injection_mode_security_note);
-            containerBridgeActions.setVisibility(View.VISIBLE);
+        SettingsUiModel.EngineCardState card = SettingsUiModel.resolveEngineCard(running, bridgeStatus);
+        applyEngineCardState(card);
+    }
+
+    private void applyEngineCardState(SettingsUiModel.EngineCardState card) {
+        int cardBgRes;
+        int iconRes;
+        int textColorRes;
+        int badgeBgRes;
+        if (card.tone == SettingsUiModel.CardTone.OK) {
+            cardBgRes = R.drawable.bg_status_ok;
+            iconRes = R.drawable.ic_check_circle;
+            textColorRes = R.color.status_ok_text;
+            badgeBgRes = R.drawable.bg_badge_ok;
+        } else if (card.tone == SettingsUiModel.CardTone.WARN) {
+            cardBgRes = R.drawable.bg_status_warn;
+            iconRes = R.drawable.ic_warning;
+            textColorRes = R.color.status_warn_text;
+            badgeBgRes = R.drawable.bg_badge_warn;
         } else {
-            applyEngineCardStyle(
-                    R.drawable.bg_status_info, R.drawable.ic_bolt, R.color.status_info_text,
-                    R.drawable.bg_badge_info, R.string.badge_fallback);
-            tvInjectionMode.setText(R.string.injection_mode_split_hole);
-            tvInjectionModeNote.setText(R.string.injection_mode_split_note);
-            containerBridgeActions.setVisibility(View.VISIBLE);
+            cardBgRes = R.drawable.bg_status_info;
+            iconRes = R.drawable.ic_bolt;
+            textColorRes = R.color.status_info_text;
+            badgeBgRes = R.drawable.bg_badge_info;
         }
+
+        int badgeTextRes;
+        int titleRes;
+        int noteRes;
+        switch (card.kind) {
+            case SERVICE_PENDING:
+                badgeTextRes = R.string.badge_pending;
+                titleRes = R.string.injection_mode_pending;
+                noteRes = R.string.injection_mode_split_note;
+                break;
+            case BRIDGE_V5_EVDEV:
+                badgeTextRes = R.string.badge_v5;
+                titleRes = R.string.injection_mode_mouse_bridge;
+                noteRes = R.string.injection_mode_bridge_note;
+                break;
+            case BRIDGE_NO_EVDEV:
+                badgeTextRes = R.string.badge_partial;
+                titleRes = R.string.injection_mode_bridge_no_evdev;
+                noteRes = R.string.injection_mode_no_evdev_note;
+                break;
+            case BRIDGE_OUTDATED:
+                badgeTextRes = R.string.badge_update;
+                titleRes = R.string.injection_mode_bridge_outdated;
+                noteRes = R.string.injection_mode_outdated_note;
+                break;
+            case BRIDGE_AUTH_FAILED:
+                badgeTextRes = R.string.badge_auth;
+                titleRes = R.string.injection_mode_bridge_auth_failed;
+                noteRes = R.string.injection_mode_auth_failed_note;
+                break;
+            case BRIDGE_SECURITY_BLOCKED:
+                badgeTextRes = R.string.badge_blocked;
+                titleRes = R.string.injection_mode_bridge_security;
+                noteRes = R.string.injection_mode_security_note;
+                break;
+            case FALLBACK_SPLIT_HOLE:
+            default:
+                badgeTextRes = R.string.badge_fallback;
+                titleRes = R.string.injection_mode_split_hole;
+                noteRes = R.string.injection_mode_split_note;
+                break;
+        }
+
+        applyEngineCardStyle(cardBgRes, iconRes, textColorRes, badgeBgRes, badgeTextRes);
+        tvInjectionMode.setText(titleRes);
+        tvInjectionModeNote.setText(noteRes);
+        containerBridgeActions.setVisibility(card.showBridgeActions ? View.VISIBLE : View.GONE);
     }
 
     private void applyEngineCardStyle(
@@ -669,26 +691,6 @@ public final class SettingsActivity extends Activity
         }
     }
 
-    private static float progressToSensitivity(int progress) {
-        float raw = TouchpadPrefs.MIN_SENSITIVITY + (progress * 0.1f);
-        return Math.round(raw * 10f) / 10f;
-    }
-
-    private static int sensitivityToProgress(float sensitivity) {
-        int p = Math.round((sensitivity - TouchpadPrefs.MIN_SENSITIVITY) * 10f);
-        return Math.max(0, Math.min(47, p));
-    }
-
-    private static float progressToScrollSpeed(int progress) {
-        float raw = TouchpadPrefs.MIN_SCROLL_SPEED + (progress * 0.1f);
-        return Math.round(raw * 10f) / 10f;
-    }
-
-    private static int scrollSpeedToProgress(float scrollSpeed) {
-        int p = Math.round((scrollSpeed - TouchpadPrefs.MIN_SCROLL_SPEED) * 10f);
-        return Math.max(0, Math.min(28, p));
-    }
-
     private void updateDoubleTapDelayVisibility(boolean visible) {
         if (containerDoubleTapDelay != null) {
             containerDoubleTapDelay.setVisibility(visible ? View.VISIBLE : View.GONE);
@@ -704,21 +706,5 @@ public final class SettingsActivity extends Activity
         } else {
             tvDoubleTapDelayValue.setText(delayMs + " ms");
         }
-    }
-
-    private static int progressToDoubleTapDelayMs(int progress) {
-        int ms = TouchpadPrefs.MIN_DOUBLE_TAP_CLICK_DELAY_MS
-                + (progress * TouchpadPrefs.STEP_DOUBLE_TAP_CLICK_DELAY_MS);
-        return Math.max(TouchpadPrefs.MIN_DOUBLE_TAP_CLICK_DELAY_MS,
-                Math.min(TouchpadPrefs.MAX_DOUBLE_TAP_CLICK_DELAY_MS, ms));
-    }
-
-    private static int doubleTapDelayMsToProgress(int delayMs) {
-        int maxProgress = (TouchpadPrefs.MAX_DOUBLE_TAP_CLICK_DELAY_MS
-                - TouchpadPrefs.MIN_DOUBLE_TAP_CLICK_DELAY_MS)
-                / TouchpadPrefs.STEP_DOUBLE_TAP_CLICK_DELAY_MS;
-        int p = Math.round((float) (delayMs - TouchpadPrefs.MIN_DOUBLE_TAP_CLICK_DELAY_MS)
-                / (float) TouchpadPrefs.STEP_DOUBLE_TAP_CLICK_DELAY_MS);
-        return Math.max(0, Math.min(maxProgress, p));
     }
 }

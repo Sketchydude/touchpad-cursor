@@ -12,7 +12,8 @@ Run this checklist on a real Android device (reference: Xiaomi POCO X5 5G, Andro
 - [ ] `./start-bridge.sh` starts `MouseBridgeDaemon V5`, logs `Evdev READY` and `Broadcast completed: result=-1`, and **never** logs the session token.
 - [ ] Settings card turns green (**Active engine: Evdev Real-Time V5 (authenticated)**).
 - [ ] Unplugging USB keeps the daemon running and responsive.
-- [ ] Unauthenticated probe (`printf "PING\n" | toybox nc -w 1 127.0.0.1 41973`) receives `CHAL ...` → `ERR_AUTH` without disrupting the active app session.
+- [ ] Unauthenticated probe (`printf "PING\n" | toybox nc -w 1 127.0.0.1 41973`) receives `CHAL ...` → `ERR_AUTH` without disrupting the active app session or triggering `auth-refresh` broadcasts while the app is connected.
+- [ ] Rapidly tapping **Reconnect** (or sending repeated token broadcasts while disconnected/connected) settles cleanly on the green `V5 • Real-Time` state without dropping back to fallback mode.
 
 ## 3. Core Gestures & Overlays
 - [ ] 1-finger move tracks smoothly with zero jump on initial touch; edge navigation gestures still work outside the margin.

@@ -22,7 +22,7 @@
     <string name="injection_mode_no_evdev_note">O daemon V5 está conectado e autenticado para cliques instantâneos e rolagem suave ao soltar, mas não conseguiu ler /dev/input/eventX neste aparelho (sem arraste simultâneo).</string>
     <string name="injection_mode_outdated_note">Uma instância antiga do daemon (sem autenticação mútua V5) ainda está rodando no aparelho. Copie e execute o comando ADB abaixo (ele encerra o processo antigo e inicia o V5) e depois toque em Reconectar.</string>
     <string name="injection_mode_auth_failed_note">O daemon V5 rejeitou a conexão porque o token de sessão mudou ou ainda não foi sincronizado. Toque em Reconectar ou reinicie o daemon via ADB abaixo para reenviar o token.</string>
-    <string name="injection_mode_split_note">Cliques e rolagem funcionam sem ADB. Para arraste simultâneo ao vivo e rolagem pixel-a-pixel contínua na taxa de atualização da tela, inicie o Motor V5 via ADB abaixo (1 comando, continua rodando após desconectar o cabo):</string>
+    <string name="injection_mode_split_note">Cliques e rolagem funcionam sem ADB. Para arraste simultâneo ao vivo e rolagem pixel-a-pixel contínua a até ~120 Hz (limite de injeção de 8 ms), inicie o Motor V5 via ADB abaixo (1 comando, continua rodando após desconectar o cabo):</string>
     <string name="injection_mode_security_note">No Xiaomi / HyperOS, ative \"Depuração USB (Configurações de segurança)\" nas Opções de desenvolvedor para liberar injeção de eventos (mesma opção exigida pelo scrcpy) e toque em Reconectar.</string>
 
     <string name="btn_copy_adb_cmd">Copiar comando ADB</string>

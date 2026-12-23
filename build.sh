@@ -5,11 +5,10 @@ set -euo pipefail
 # Single source of truth for version: version.properties (MAJOR.MINOR.PATCH + VERSION_CODE).
 # AndroidManifest.xml intentionally omits android:versionCode / android:versionName so
 # aapt2 link injects them via --version-code / --version-name without mutating tracked files.
+#
 # Usage:
-#   ./build.sh                 # Build current version from version.properties
-#   ./build.sh --bump-patch    # Increment PATCH and VERSION_CODE, then build
-#   ./build.sh --bump-minor    # Increment MINOR, reset PATCH, increment VERSION_CODE, then build
-#   ./build.sh --bump-major    # Increment MAJOR, reset MINOR/PATCH, increment VERSION_CODE, then build
+#   KEYSTORE_FILE=... KEY_ALIAS=... KEY_PASS=... ./build.sh [--bump-patch|--bump-minor|--bump-major]
+#   ./build.sh --allow-dev-keystore [--bump-patch|--bump-minor|--bump-major]
 #
 # Pipeline: aapt2 compile -> aapt2 link -> javac --release 11 -Xlint:all -Werror ->
 #           d8 --min-api 26 -> inject classes.dex -> zipalign -f 4 -> apksigner sign
@@ -19,15 +18,58 @@ VERSION_FILE="${ROOT_DIR}/version.properties"
 MANIFEST_FILE="${ROOT_DIR}/AndroidManifest.xml"
 
 if [[ ! -f "${VERSION_FILE}" ]]; then
-    echo "ERRO: version.properties não encontrado em ${VERSION_FILE}" >&2
+    echo "ERROR: version.properties not found at ${VERSION_FILE}" >&2
     exit 1
+fi
+
+BUMP_MODE="none"
+ALLOW_DEV_KEYSTORE=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bump-patch|--bump-minor|--bump-major)
+            if [[ "${BUMP_MODE}" != "none" ]]; then
+                echo "ERROR: specify at most one --bump-* flag." >&2
+                exit 1
+            fi
+            BUMP_MODE="$1"
+            ;;
+        --allow-dev-keystore)
+            ALLOW_DEV_KEYSTORE=1
+            ;;
+        *)
+            echo "Usage: $0 [--allow-dev-keystore] [--bump-patch|--bump-minor|--bump-major]" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+DEFAULT_DEV_PASS="touchpadcursor123"
+KEYSTORE_DIR="${ROOT_DIR}/keystore"
+KEYSTORE_FILE="${KEYSTORE_FILE:-${KEYSTORE_DIR}/touchpad-cursor.jks}"
+KEY_ALIAS="${KEY_ALIAS:-touchpadcursor}"
+
+# Validate signing credentials BEFORE mutating version.properties or building.
+if [[ "${ALLOW_DEV_KEYSTORE}" -eq 1 ]]; then
+    KEY_PASS="${KEY_PASS:-${DEFAULT_DEV_PASS}}"
+    if [[ "${KEY_PASS}" == "${DEFAULT_DEV_PASS}" ]]; then
+        echo "WARNING: using default development keystore password (--allow-dev-keystore)." >&2
+        echo "         Do NOT publish APKs signed with the development keystore." >&2
+    fi
+else
+    if [[ -z "${KEY_PASS:-}" || "${KEY_PASS}" == "${DEFAULT_DEV_PASS}" ]]; then
+        echo "ERROR: refusing to sign without an explicit KEY_PASS (or with the default dev password)." >&2
+        echo "       For releases, set KEYSTORE_FILE, KEY_ALIAS, and KEY_PASS." >&2
+        echo "       For local development only, pass --allow-dev-keystore." >&2
+        exit 1
+    fi
 fi
 
 # Load version properties
 # shellcheck disable=SC1090
 source "${VERSION_FILE}"
 
-BUMP_MODE="${1:-none}"
 case "${BUMP_MODE}" in
     none)
         ;;
@@ -45,10 +87,6 @@ case "${BUMP_MODE}" in
         VERSION_MINOR=0
         VERSION_PATCH=0
         VERSION_CODE=$((VERSION_CODE + 1))
-        ;;
-    *)
-        echo "Uso: $0 [--bump-patch|--bump-minor|--bump-major]" >&2
-        exit 1
         ;;
 esac
 
@@ -98,34 +136,24 @@ APKSIGNER="${BUILD_TOOLS}/apksigner"
 
 BUILD_DIR="${ROOT_DIR}/build"
 DIST_DIR="${ROOT_DIR}/dist"
-KEYSTORE_DIR="${ROOT_DIR}/keystore"
-KEYSTORE_FILE="${KEYSTORE_FILE:-${KEYSTORE_DIR}/touchpad-cursor.jks}"
-KEY_ALIAS="${KEY_ALIAS:-touchpadcursor}"
-DEFAULT_DEV_PASS="touchpadcursor123"
-KEY_PASS="${KEY_PASS:-${DEFAULT_DEV_PASS}}"
-
-if [[ "${KEY_PASS}" == "${DEFAULT_DEV_PASS}" ]]; then
-    echo "AVISO: usando senha padrão de desenvolvimento para o keystore." >&2
-    echo "       Para publicar uma release no GitHub, defina KEYSTORE_FILE, KEY_ALIAS e KEY_PASS." >&2
-fi
 
 # Sanity checks
 for tool in "${AAPT2}" "${D8}" "${ZIPALIGN}" "${APKSIGNER}" javac keytool zip; do
     if ! command -v "${tool}" >/dev/null 2>&1 && [[ ! -x "${tool}" ]]; then
-        echo "ERRO: ferramenta não encontrada: ${tool}" >&2
+        echo "ERROR: required tool not found: ${tool}" >&2
         exit 1
     fi
 done
 
 if [[ ! -f "${ANDROID_JAR}" ]]; then
-    echo "ERRO: android.jar não encontrado em ${ANDROID_JAR}" >&2
+    echo "ERROR: android.jar not found at ${ANDROID_JAR}" >&2
     exit 1
 fi
 
-# Generate persistent signing keystore once (keep this keystore for future updates)
+# Generate signing keystore once if missing (keep this keystore for future updates)
 mkdir -p "$(dirname "${KEYSTORE_FILE}")"
 if [[ ! -f "${KEYSTORE_FILE}" ]]; then
-    echo "[0/7] Gerando keystore persistente em ${KEYSTORE_FILE}..."
+    echo "[0/7] Generating signing keystore at ${KEYSTORE_FILE}..."
     keytool -genkeypair \
         -keystore "${KEYSTORE_FILE}" \
         -storetype JKS \
@@ -138,17 +166,17 @@ if [[ ! -f "${KEYSTORE_FILE}" ]]; then
         -dname "CN=Touchpad Cursor Dev, OU=OpenSource, O=TouchpadCursor, C=US"
 fi
 
-echo "==> Compilando ${APP_SLUG} v${VERSION_NAME} (build ${VERSION_CODE})..."
+echo "==> Building ${APP_SLUG} v${VERSION_NAME} (build ${VERSION_CODE})..."
 
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}/compiled_res" "${BUILD_DIR}/gen" "${BUILD_DIR}/obj" "${BUILD_DIR}/dex" "${DIST_DIR}"
 
-echo "[1/7] Compilando recursos (aapt2 compile)..."
+echo "[1/7] Compiling resources (aapt2 compile)..."
 "${AAPT2}" compile \
     --dir "${ROOT_DIR}/res" \
     -o "${BUILD_DIR}/compiled_res/resources.zip"
 
-echo "[2/7] Linkando manifesto e recursos (aapt2 link)..."
+echo "[2/7] Linking manifest and resources (aapt2 link)..."
 "${AAPT2}" link \
     -I "${ANDROID_JAR}" \
     --manifest "${MANIFEST_FILE}" \
@@ -160,7 +188,7 @@ echo "[2/7] Linkando manifesto e recursos (aapt2 link)..."
     -o "${BUILD_DIR}/unsigned.apk" \
     "${BUILD_DIR}/compiled_res/resources.zip"
 
-echo "[3/7] Compilando Java 11 (javac --release 11)..."
+echo "[3/7] Compiling Java 11 (javac --release 11 -Xlint:all -Werror)..."
 JAVA_SOURCES=()
 while IFS= read -r -d '' f; do
     JAVA_SOURCES+=("$f")
@@ -175,7 +203,7 @@ javac \
     -d "${BUILD_DIR}/obj" \
     "${JAVA_SOURCES[@]}"
 
-echo "[4/7] Convertendo bytecode para DEX (d8 --min-api 26)..."
+echo "[4/7] Converting bytecode to DEX (d8 --min-api 26)..."
 CLASS_FILES=()
 while IFS= read -r -d '' f; do
     CLASS_FILES+=("$f")
@@ -187,13 +215,13 @@ done < <(find "${BUILD_DIR}/obj" -name "*.class" -print0)
     --output "${BUILD_DIR}/dex" \
     "${CLASS_FILES[@]}"
 
-echo "[5/7] Inserindo classes.dex no APK não assinado..."
+echo "[5/7] Injecting classes.dex into unsigned APK..."
 (
     cd "${BUILD_DIR}/dex"
     zip -q -u "${BUILD_DIR}/unsigned.apk" classes.dex
 )
 
-echo "[6/7] Alinhando APK (zipalign -f 4)..."
+echo "[6/7] Aligning APK (zipalign -f 4)..."
 "${ZIPALIGN}" -f 4 \
     "${BUILD_DIR}/unsigned.apk" \
     "${BUILD_DIR}/aligned.apk"
@@ -202,7 +230,7 @@ APK_FILENAME="${APP_SLUG}-v${VERSION_NAME}-b${VERSION_CODE}.apk"
 SIGNED_APK="${DIST_DIR}/${APK_FILENAME}"
 LATEST_LINK="${DIST_DIR}/${APP_SLUG}-latest.apk"
 
-echo "[7/7] Assinando APK (apksigner sign)..."
+echo "[7/7] Signing APK (apksigner sign)..."
 "${APKSIGNER}" sign \
     --ks "${KEYSTORE_FILE}" \
     --ks-key-alias "${KEY_ALIAS}" \
@@ -211,8 +239,11 @@ echo "[7/7] Assinando APK (apksigner sign)..."
     --out "${SIGNED_APK}" \
     "${BUILD_DIR}/aligned.apk"
 
-"${APKSIGNER}" verify --verbose "${SIGNED_APK}" >/dev/null
+CERT_SHA256="$("${APKSIGNER}" verify --print-certs "${SIGNED_APK}" | awk '/SHA-256/{line=$0} END{print line}')"
 ln -sfn "${APK_FILENAME}" "${LATEST_LINK}"
 
-echo "OK! APK assinado gerado em: ${SIGNED_APK}"
-echo "    Atalho mais recente:    ${LATEST_LINK} -> ${APK_FILENAME}"
+echo "OK! Signed APK written to: ${SIGNED_APK}"
+echo "    Latest symlink:        ${LATEST_LINK} -> ${APK_FILENAME}"
+if [[ -n "${CERT_SHA256}" ]]; then
+    echo "    Signing cert:          ${CERT_SHA256}"
+fi

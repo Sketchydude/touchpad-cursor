@@ -6,7 +6,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Sketchydude/touchpad-cursor)](https://github.com/Sketchydude/touchpad-cursor/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Native Android application (**100% pure Java 11**, **zero third-party libraries**, **no Gradle**, **no JNI**, **no root**) that turns the inner area of your phone's screen into a laptop-style touchpad controlling a floating cursor — featuring **real-time simultaneous live dragging** and **continuous pixel-exact 2-finger scrolling** at up to your display's refresh rate.
+Native Android application (**100% pure Java 11**, **zero third-party libraries**, **no Gradle**, **no JNI**, **no root**) that turns the inner area of your phone's screen into a laptop-style touchpad controlling a floating cursor — featuring **real-time simultaneous live dragging** and **continuous pixel-exact 2-finger scrolling** at up to ~120 Hz (`8 ms` injection cap).
 
 Screen edges remain untouched so Android's system navigation gestures always keep working.
 
@@ -33,7 +33,7 @@ Screen edges remain untouched so Android's system navigation gestures always kee
 | **2 consecutive taps** | Double-click | Second tap within `320 ms`, locked on cursor position |
 | **Double-tap & hold on 2nd** *(default)* | **Live simultaneous drag** | Hold `160 ms` on 2nd tap; cursor switches to 4-way cross + translucent halo; configurable click delay (`0–350 ms`, default `180 ms`) prevents pre-clicking before drag |
 | **Touch & hold 1 finger** *(optional)* | **Live simultaneous drag** | Hold `300 ms` stationary (`≤ 12 dp`), with instant `0 ms` clicks |
-| **2 fingers (vertical or horizontal)** | **Real-time live scrolling** | Continuous pixel-exact scroll (up to display refresh rate), speed regulator (`0.2×–3.0×`), optional invert |
+| **2 fingers (vertical or horizontal)** | **Real-time live scrolling** | Continuous pixel-exact scroll (up to ~120 Hz / `8 ms` injection cap), speed regulator (`0.2×–3.0×`), optional invert |
 | **2 stationary fingers** *(or long press)* | Right click / context menu | `< 320 ms` without movement (configurable in Settings) |
 | **3 fingers tap** | Disable touchpad mode | Duration `< 450 ms`, movement `< 20 dp` |
 
@@ -51,7 +51,7 @@ Screen edges remain untouched so Android's system navigation gestures always kee
 
 Touchpad Cursor works in **two modes**:
 1. **Standard Mode (No PC / No ADB needed):** clicks, double-clicks, right-click, 3-finger deactivate, and fallback scrolling work right after installing the APK and enabling Accessibility.
-2. **Evdev Real-Time V5 Mode (Optional, 1 ADB command, no root):** unlocks **simultaneous live drag** and **continuous pixel-exact 2-finger scrolling** (up to your display's refresh rate) that survive unplugging USB until the phone reboots.
+2. **Evdev Real-Time V5 Mode (Optional, 1 ADB command, no root):** unlocks **simultaneous live drag** and **continuous pixel-exact 2-finger scrolling** (up to ~120 Hz / `8 ms` injection cap) that survive unplugging USB until the phone reboots.
 
 ### Option A — Standard Android (Pixel, Samsung, Motorola, AOSP)
 
@@ -150,7 +150,7 @@ Because Accessibility Services have broad capabilities on Android, every permiss
 2. **Evdev Real-Time V5 Daemon (`MouseBridgeDaemon` + `EvdevTouchTracker`):**
    - Pure-Java daemon bundled inside the APK, launched as `shell` (UID `2000`, no root) via `setsid app_process`.
    - Auto-detects the physical touchscreen via `getevent -p` and reads Linux `struct input_event` packets directly from `/dev/input/eventX` (below Android 14's `InputDispatcher` / `InputVerifier`).
-   - Streams clean single-pointer (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) `ACTION_DOWN → ACTION_MOVE → ACTION_UP` events at up to the display's refresh rate across all 4 screen rotations (`0°`, `90°`, `180°`, `270°`) with seamless edge re-anchoring.
+   - Streams clean single-pointer (`deviceId = -1`, `SOURCE_TOUCHSCREEN`) `ACTION_DOWN → ACTION_MOVE → ACTION_UP` events at up to ~120 Hz (`MIN_MOVE_INJECT_INTERVAL_MS = 8 ms`) across all 4 screen rotations (`0°`, `90°`, `180°`, `270°`) with seamless edge re-anchoring.
 3. **Mutual HMAC-SHA256 Authentication (`BridgeAuthUtil` + `BridgeAuthReceiver`):**
    - On startup, the daemon generates a fresh 256-bit `SecureRandom` session token (never logged) and delivers it exclusively to `com.touchpadcursor/.BridgeAuthReceiver` via an explicit broadcast protected by `android.permission.DUMP` (held by `shell`/system, inaccessible to third-party apps).
    - Every TCP connection to `127.0.0.1:41973` performs a mutual HMAC-SHA256 challenge-response handshake (`CHAL <serverNonce>` → `AUTH2 <clientNonce> <clientMac>` → `OK AUTH2 <serverMac>`) verified in constant time (`MessageDigest.isEqual`). The raw token never crosses the socket, rogue local servers on port `41973` are rejected, and all socket line reads enforce a hard `256-byte` limit against OOM DoS attacks.
@@ -170,13 +170,14 @@ Because Accessibility Services have broad capabilities on Android, every permiss
 Versions are managed centrally in [`version.properties`](version.properties):
 
 ```bash
-./build.sh                # Build current version from version.properties
-./build.sh --bump-patch   # Increment PATCH and VERSION_CODE, then build
-./build.sh --bump-minor   # Increment MINOR, reset PATCH, increment VERSION_CODE, then build
-./build.sh --bump-major   # Increment MAJOR, reset MINOR/PATCH, increment VERSION_CODE, then build
+# Local development builds require explicit opt-in for the dev keystore password:
+./build.sh --allow-dev-keystore                # Build current version from version.properties
+./build.sh --allow-dev-keystore --bump-patch   # Increment PATCH and VERSION_CODE, then build
+./build.sh --allow-dev-keystore --bump-minor   # Increment MINOR, reset PATCH, increment VERSION_CODE
+./build.sh --allow-dev-keystore --bump-major   # Increment MAJOR, reset MINOR/PATCH, increment VERSION_CODE
 ```
 
-Signed APKs are written to `dist/` (`dist/touchpad-cursor-vX.Y.Z-bN.apk` + `dist/touchpad-cursor-latest.apk`).
+Signed APKs are written to `dist/` (`dist/touchpad-cursor-vX.Y.Z-bN.apk` + `dist/touchpad-cursor-latest.apk`), and `build.sh` prints the signing certificate's SHA-256 fingerprint. Running `./build.sh` without `KEY_PASS` (or with the default dev password) fails unless `--allow-dev-keystore` is explicitly provided.
 
 > **Public Release Signing:** never commit private keys (`keystore/` is gitignored). Sign public releases with your own dedicated keystore stored outside the repository:
 > ```bash
@@ -185,9 +186,9 @@ Signed APKs are written to `dist/` (`dist/touchpad-cursor-vX.Y.Z-bN.apk` + `dist
 > ```
 > Keep a safe backup of your release keystore — it is required for all future updates.
 
-### Running the Automated Tests (31 unit + 7 daemon loopback tests, pure Java)
+### Running the Automated Tests (32 unit + 10 daemon + 7 client loopback tests, pure Java)
 
-See [`docs/testing.md`](docs/testing.md) and [`docs/manual-test-checklist.md`](docs/manual-test-checklist.md) for the full testing strategy.
+See [`docs/testing.md`](docs/testing.md), [`docs/manual-test-checklist.md`](docs/manual-test-checklist.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full testing and contribution guidelines.
 
 ```bash
 ANDROID_JAR="${ANDROID_HOME:-$HOME/Android/Sdk}/platforms/android-34/android.jar"
@@ -202,11 +203,16 @@ javac --release 11 -Xlint:all -Werror -cp "$ANDROID_JAR" -d build/test-classes \
   src/com/touchpadcursor/EvdevTouchTracker.java \
   src/com/touchpadcursor/LandscapeAutoController.java \
   src/com/touchpadcursor/BridgeAuthUtil.java \
+  src/com/touchpadcursor/AndroidInputBackend.java \
   src/com/touchpadcursor/MouseBridgeDaemon.java \
+  src/com/touchpadcursor/MouseBridgeClient.java \
+  src/com/touchpadcursor/SettingsUiModel.java \
   test/com/touchpadcursor/TouchpadUnitTests.java \
-  test/com/touchpadcursor/MouseBridgeDaemonTests.java
+  test/com/touchpadcursor/MouseBridgeDaemonTests.java \
+  test/com/touchpadcursor/MouseBridgeClientTests.java
 java -cp "build/test-classes:$ANDROID_JAR" com.touchpadcursor.TouchpadUnitTests
 java -cp "build/test-classes:$ANDROID_JAR" com.touchpadcursor.MouseBridgeDaemonTests
+java -cp "build/test-classes:$ANDROID_JAR" com.touchpadcursor.MouseBridgeClientTests
 ```
 
 ---

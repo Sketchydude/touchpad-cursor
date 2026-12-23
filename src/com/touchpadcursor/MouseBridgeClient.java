@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Bidirectional non-blocking loopback client connecting TouchpadAccessibilityService to
@@ -60,14 +61,28 @@ public final class MouseBridgeClient {
         void onRemoteScrollEnded();
     }
 
+    /** Callback delivery seam (main-looper Handler in production, inline in pure-JVM tests). */
+    interface CallbackDispatcher {
+        void dispatch(Runnable runnable);
+    }
+
+    /** Package-private lifecycle hook for deterministic reconnect-race tests. */
+    interface GenerationCleanupHookForTest {
+        void beforeCleanup(long generation, boolean isReader);
+    }
+
     private static final int CONNECT_TIMEOUT_MS = 350;
     private static final int AUTH_READ_TIMEOUT_MS = 400;
     private static final int READ_TIMEOUT_MS = 1000;
 
     private final BridgeCallback callback;
     private final TokenProvider tokenProvider;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>(64);
+    private final String host;
+    private final int port;
+    private final CallbackDispatcher dispatcher;
+
+    private final AtomicLong connectionSeq = new AtomicLong(0L);
+    private final Object stateLock = new Object();
 
     private final AtomicInteger clickCount = new AtomicInteger(0);
     private final AtomicInteger dragCount = new AtomicInteger(0);
@@ -76,13 +91,52 @@ public final class MouseBridgeClient {
     private volatile Status status = Status.DISCONNECTED;
     private volatile String statusDetail = "";
     private volatile boolean stopped = false;
+    private volatile LinkedBlockingQueue<String> activeQueue;
+    private volatile GenerationCleanupHookForTest cleanupHookForTest;
 
     private Thread workerThread;
-    private volatile Socket socket;
+    private Socket activeSocket;
 
     public MouseBridgeClient(BridgeCallback callback, TokenProvider tokenProvider) {
+        this(callback, tokenProvider, MouseBridgeDaemon.BIND_HOST, MouseBridgeDaemon.PORT,
+                createMainLooperDispatcher());
+    }
+
+    /** Package-private constructor for pure-JVM loopback tests without Android Looper/Handler. */
+    MouseBridgeClient(
+            BridgeCallback callback,
+            TokenProvider tokenProvider,
+            String host,
+            int port,
+            CallbackDispatcher dispatcher) {
         this.callback = callback;
         this.tokenProvider = tokenProvider;
+        this.host = host;
+        this.port = port;
+        this.dispatcher = dispatcher != null ? dispatcher : new CallbackDispatcher() {
+            @Override
+            public void dispatch(Runnable runnable) {
+                runnable.run();
+            }
+        };
+    }
+
+    private static CallbackDispatcher createMainLooperDispatcher() {
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        return new CallbackDispatcher() {
+            @Override
+            public void dispatch(Runnable runnable) {
+                mainHandler.post(runnable);
+            }
+        };
+    }
+
+    void setCleanupHookForTest(GenerationCleanupHookForTest hook) {
+        this.cleanupHookForTest = hook;
+    }
+
+    long getCurrentGenerationForTest() {
+        return connectionSeq.get();
     }
 
     public Status getStatus() {
@@ -115,27 +169,54 @@ public final class MouseBridgeClient {
         return scrollCount.get();
     }
 
-    public synchronized void startOrReconnect() {
-        stopped = false;
-        closeSocketQuietly();
-        if (workerThread != null && workerThread.isAlive()) {
-            workerThread.interrupt();
+    public void startOrReconnect() {
+        Socket previousSocket;
+        Thread previousWorker;
+        long generation;
+        LinkedBlockingQueue<String> nextQueue = new LinkedBlockingQueue<>(64);
+        Thread nextWorker;
+
+        synchronized (stateLock) {
+            stopped = false;
+            generation = connectionSeq.incrementAndGet();
+            previousSocket = activeSocket;
+            activeSocket = null;
+            previousWorker = workerThread;
+            activeQueue = nextQueue;
+            nextWorker = new Thread(
+                    new WorkerRunnable(generation, nextQueue),
+                    "MouseBridgeClient-" + generation);
+            nextWorker.setDaemon(true);
+            workerThread = nextWorker;
         }
-        queue.clear();
-        workerThread = new Thread(new WorkerRunnable(), "MouseBridgeClient");
-        workerThread.setDaemon(true);
-        workerThread.start();
+
+        closeSocketQuietly(previousSocket);
+        if (previousWorker != null && previousWorker.isAlive()) {
+            previousWorker.interrupt();
+        }
+        nextWorker.start();
     }
 
-    public synchronized void shutdown() {
-        stopped = true;
-        queue.clear();
-        closeSocketQuietly();
-        if (workerThread != null) {
-            workerThread.interrupt();
+    public void shutdown() {
+        Socket previousSocket;
+        Thread previousWorker;
+        long shutdownGen;
+
+        synchronized (stateLock) {
+            stopped = true;
+            shutdownGen = connectionSeq.incrementAndGet();
+            activeQueue = null;
+            previousSocket = activeSocket;
+            activeSocket = null;
+            previousWorker = workerThread;
             workerThread = null;
         }
-        updateStatus(Status.DISCONNECTED, "");
+
+        closeSocketQuietly(previousSocket);
+        if (previousWorker != null) {
+            previousWorker.interrupt();
+        }
+        updateStatus(shutdownGen, Status.DISCONNECTED, "");
     }
 
     public void sendClick(float x, float y) {
@@ -193,37 +274,75 @@ public final class MouseBridgeClient {
         if (!isBridgeConnected()) {
             return;
         }
-        queue.offer(cmd);
+        LinkedBlockingQueue<String> q = activeQueue;
+        if (q != null) {
+            q.offer(cmd);
+        }
     }
 
-    private void updateStatus(final Status next, final String detail) {
-        final String safeDetail = detail != null ? detail : "";
-        if (this.status == next && safeDetail.equals(this.statusDetail)) {
+    private boolean isCurrentGeneration(long generation) {
+        return connectionSeq.get() == generation;
+    }
+
+    private boolean attachSocketIfCurrent(long generation, Socket candidate) {
+        synchronized (stateLock) {
+            if (stopped || connectionSeq.get() != generation) {
+                return false;
+            }
+            activeSocket = candidate;
+            return true;
+        }
+    }
+
+    private void closeOwnedSocket(Socket ownedSocket) {
+        if (ownedSocket == null) {
             return;
         }
-        this.status = next;
-        this.statusDetail = safeDetail;
+        synchronized (stateLock) {
+            if (activeSocket == ownedSocket) {
+                activeSocket = null;
+            }
+        }
+        closeSocketQuietly(ownedSocket);
+    }
+
+    private void updateStatus(final long generation, final Status next, final String detail) {
+        final String safeDetail = detail != null ? detail : "";
+        synchronized (stateLock) {
+            if (connectionSeq.get() != generation) {
+                return;
+            }
+            if (this.status == next && safeDetail.equals(this.statusDetail)) {
+                return;
+            }
+            this.status = next;
+            this.statusDetail = safeDetail;
+        }
         Diag.log("BridgeClient", "status=" + next.name()
                 + (safeDetail.isEmpty() ? "" : " (" + safeDetail + ")"));
         if (callback != null) {
-            mainHandler.post(new Runnable() {
+            dispatcher.dispatch(new Runnable() {
                 @Override
                 public void run() {
-                    callback.onBridgeStatusChanged(next, safeDetail);
+                    if (connectionSeq.get() == generation) {
+                        callback.onBridgeStatusChanged(next, safeDetail);
+                    }
                 }
             });
         }
     }
 
-    private void handleIncomingLine(String line) {
-        if (line == null || line.isEmpty() || callback == null) {
+    private void handleIncomingLine(final long generation, String line) {
+        if (line == null || line.isEmpty() || callback == null || !isCurrentGeneration(generation)) {
             return;
         }
         if ("SE".equals(line)) {
-            mainHandler.post(new Runnable() {
+            dispatcher.dispatch(new Runnable() {
                 @Override
                 public void run() {
-                    callback.onRemoteScrollEnded();
+                    if (isCurrentGeneration(generation)) {
+                        callback.onRemoteScrollEnded();
+                    }
                 }
             });
             return;
@@ -237,10 +356,12 @@ public final class MouseBridgeClient {
                     if (!Float.isFinite(x) || !Float.isFinite(y)) {
                         return;
                     }
-                    mainHandler.post(new Runnable() {
+                    dispatcher.dispatch(new Runnable() {
                         @Override
                         public void run() {
-                            callback.onRemoteCursorMoved(x, y);
+                            if (isCurrentGeneration(generation)) {
+                                callback.onRemoteCursorMoved(x, y);
+                            }
                         }
                     });
                 } catch (Throwable t) {
@@ -258,10 +379,12 @@ public final class MouseBridgeClient {
                     if (!Float.isFinite(x) || !Float.isFinite(y)) {
                         return;
                     }
-                    mainHandler.post(new Runnable() {
+                    dispatcher.dispatch(new Runnable() {
                         @Override
                         public void run() {
-                            callback.onRemoteDragEnded(x, y);
+                            if (isCurrentGeneration(generation)) {
+                                callback.onRemoteDragEnded(x, y);
+                            }
                         }
                     });
                 } catch (Throwable t) {
@@ -271,9 +394,7 @@ public final class MouseBridgeClient {
         }
     }
 
-    private void closeSocketQuietly() {
-        Socket s = socket;
-        socket = null;
+    private static void closeSocketQuietly(Socket s) {
         if (s != null) {
             try {
                 s.close();
@@ -284,55 +405,78 @@ public final class MouseBridgeClient {
     }
 
     private final class WorkerRunnable implements Runnable {
+        private final long generation;
+        private final LinkedBlockingQueue<String> cmdQueue;
+
+        WorkerRunnable(long generation, LinkedBlockingQueue<String> cmdQueue) {
+            this.generation = generation;
+            this.cmdQueue = cmdQueue;
+        }
+
         @Override
         public void run() {
-            Socket s = null;
+            Socket ownedSocket = null;
             Thread readerThread = null;
             try {
-                s = new Socket();
-                s.connect(new InetSocketAddress(MouseBridgeDaemon.BIND_HOST, MouseBridgeDaemon.PORT),
-                        CONNECT_TIMEOUT_MS);
-                s.setTcpNoDelay(true);
-                s.setSoTimeout(READ_TIMEOUT_MS);
-                socket = s;
+                if (stopped || !isCurrentGeneration(generation)) {
+                    return;
+                }
+                ownedSocket = new Socket();
+                if (!attachSocketIfCurrent(generation, ownedSocket)) {
+                    closeSocketQuietly(ownedSocket);
+                    ownedSocket = null;
+                    return;
+                }
+                ownedSocket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+                if (stopped || !isCurrentGeneration(generation)) {
+                    return;
+                }
+                ownedSocket.setTcpNoDelay(true);
+                ownedSocket.setSoTimeout(READ_TIMEOUT_MS);
 
                 BufferedWriter out = new BufferedWriter(
-                        new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));
-                final BufferedInputStream in = new BufferedInputStream(s.getInputStream(), 512);
+                        new OutputStreamWriter(ownedSocket.getOutputStream(), StandardCharsets.UTF_8));
+                final BufferedInputStream in = new BufferedInputStream(ownedSocket.getInputStream(), 512);
 
                 // Step 1: Protocol V5 mutual HMAC-SHA256 challenge-response handshake
                 // 1a. Wait for server challenge: "CHAL <32-hex-server-nonce>"
-                s.setSoTimeout(AUTH_READ_TIMEOUT_MS);
+                ownedSocket.setSoTimeout(AUTH_READ_TIMEOUT_MS);
                 String challengeLine;
                 try {
                     challengeLine = BridgeAuthUtil.readBoundedLine(
                             in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES);
                 } catch (SocketTimeoutException timeout) {
+                    if (stopped || !isCurrentGeneration(generation)) {
+                        return;
+                    }
                     // Older V1-V4 or early V5.0 daemons do not emit CHAL first; probe with PING.
-                    s.setSoTimeout(READ_TIMEOUT_MS);
+                    ownedSocket.setSoTimeout(READ_TIMEOUT_MS);
                     out.write("PING\n");
                     out.flush();
                     String legacyResp = BridgeAuthUtil.readBoundedLine(
                             in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES);
                     if (isLegacyDaemonReply(legacyResp)
                             || MouseBridgeDaemon.AUTH_ERR_REPLY.equals(legacyResp)) {
-                        updateStatus(Status.OUTDATED_DAEMON, legacyResp);
+                        updateStatus(generation, Status.OUTDATED_DAEMON, legacyResp);
                     } else {
-                        updateStatus(Status.DISCONNECTED, "");
+                        updateStatus(generation, Status.DISCONNECTED, "");
                     }
                     return;
                 }
 
+                if (stopped || !isCurrentGeneration(generation)) {
+                    return;
+                }
                 if (challengeLine == null) {
-                    updateStatus(Status.DISCONNECTED, "");
+                    updateStatus(generation, Status.DISCONNECTED, "");
                     return;
                 }
                 challengeLine = challengeLine.trim();
                 if (!challengeLine.startsWith(MouseBridgeDaemon.AUTH_CHALLENGE_PREFIX)) {
                     if (isLegacyDaemonReply(challengeLine)) {
-                        updateStatus(Status.OUTDATED_DAEMON, challengeLine);
+                        updateStatus(generation, Status.OUTDATED_DAEMON, challengeLine);
                     } else {
-                        updateStatus(Status.DISCONNECTED, "");
+                        updateStatus(generation, Status.DISCONNECTED, "");
                     }
                     return;
                 }
@@ -340,7 +484,7 @@ public final class MouseBridgeClient {
                 String serverNonce = challengeLine.substring(
                         MouseBridgeDaemon.AUTH_CHALLENGE_PREFIX.length()).trim();
                 if (!BridgeAuthUtil.isValidNonceFormat(serverNonce)) {
-                    updateStatus(Status.AUTH_FAILED, "bad-challenge");
+                    updateStatus(generation, Status.AUTH_FAILED, "bad-challenge");
                     return;
                 }
 
@@ -360,104 +504,123 @@ public final class MouseBridgeClient {
                 // 1c. Verify server proof in constant time (blocks rogue servers on port 41973)
                 String authResp = BridgeAuthUtil.readBoundedLine(
                         in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES);
+                if (stopped || !isCurrentGeneration(generation)) {
+                    return;
+                }
                 if (MouseBridgeDaemon.AUTH_ERR_REPLY.equals(authResp)) {
-                    // Daemon rejected proof and rate-limitedly re-broadcasted the current token to
-                    // BridgeAuthReceiver, which will trigger automatic reconnect on arrival.
-                    updateStatus(Status.AUTH_FAILED, "auth");
+                    // Daemon rejected proof and may re-broadcast the token with backoff to
+                    // BridgeAuthReceiver, which will trigger reconnect on arrival.
+                    updateStatus(generation, Status.AUTH_FAILED, "auth");
                     return;
                 }
                 if (authResp == null || !authResp.startsWith(MouseBridgeDaemon.AUTH2_OK_PREFIX)) {
                     if (isLegacyDaemonReply(authResp)) {
-                        updateStatus(Status.OUTDATED_DAEMON, authResp);
+                        updateStatus(generation, Status.OUTDATED_DAEMON, authResp);
                     } else {
-                        updateStatus(Status.DISCONNECTED, "");
+                        updateStatus(generation, Status.DISCONNECTED, "");
                     }
                     return;
                 }
 
                 String serverMac = authResp.substring(MouseBridgeDaemon.AUTH2_OK_PREFIX.length()).trim();
                 if (!BridgeAuthUtil.verifyServerProof(token, serverNonce, clientNonce, serverMac)) {
-                    updateStatus(Status.AUTH_FAILED, "server-verify-failed");
+                    updateStatus(generation, Status.AUTH_FAILED, "server-verify-failed");
                     return;
                 }
 
                 // Step 2: Mutually authenticated INJECT_EVENTS + evdev probe
-                s.setSoTimeout(READ_TIMEOUT_MS);
+                ownedSocket.setSoTimeout(READ_TIMEOUT_MS);
                 out.write("PING\n");
                 out.flush();
                 String resp = BridgeAuthUtil.readBoundedLine(
                         in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES);
+                if (stopped || !isCurrentGeneration(generation)) {
+                    return;
+                }
                 if ("ERR_SECURITY".equals(resp)) {
-                    updateStatus(Status.SECURITY_BLOCKED, "");
+                    updateStatus(generation, Status.SECURITY_BLOCKED, "");
                     return;
                 }
                 if (isLegacyDaemonReply(resp)) {
-                    updateStatus(Status.OUTDATED_DAEMON, resp);
+                    updateStatus(generation, Status.OUTDATED_DAEMON, resp);
                     return;
                 }
                 if (resp != null && resp.startsWith(MouseBridgeDaemon.PROTOCOL_V5_EVDEV_PREFIX)) {
                     String detail = resp.length() > MouseBridgeDaemon.PROTOCOL_V5_EVDEV_PREFIX.length()
                             ? resp.substring(MouseBridgeDaemon.PROTOCOL_V5_EVDEV_PREFIX.length()).trim()
                             : "evdev";
-                    s.setSoTimeout(0);
-                    updateStatus(Status.CONNECTED, detail);
+                    ownedSocket.setSoTimeout(0);
+                    updateStatus(generation, Status.CONNECTED, detail);
                 } else if (MouseBridgeDaemon.PROTOCOL_V5_BRIDGE_ONLY.equals(resp)) {
-                    s.setSoTimeout(0);
-                    updateStatus(Status.CONNECTED_NO_EVDEV, "no-evdev");
+                    ownedSocket.setSoTimeout(0);
+                    updateStatus(generation, Status.CONNECTED_NO_EVDEV, "no-evdev");
                 } else {
-                    updateStatus(Status.DISCONNECTED, "");
+                    updateStatus(generation, Status.DISCONNECTED, "");
                     return;
                 }
 
                 // Async reader thread receives P <x> <y>, E <x> <y>, SE events from daemon
                 final Thread writerRef = Thread.currentThread();
+                final Socket readerSocket = ownedSocket;
                 readerThread = new Thread(new Runnable() {
                     @Override
                     public void run() {
                         try {
                             String line;
-                            while (!stopped && (line = BridgeAuthUtil.readBoundedLine(
+                            while (!stopped && isCurrentGeneration(generation)
+                                    && (line = BridgeAuthUtil.readBoundedLine(
                                     in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES)) != null) {
-                                handleIncomingLine(line.trim());
+                                handleIncomingLine(generation, line.trim());
                             }
                         } catch (Throwable t) {
-                            if (!stopped) {
+                            if (!stopped && isCurrentGeneration(generation)) {
                                 Diag.error("BridgeClient", "reader stream closed", t);
                             }
                         } finally {
-                            if (!stopped) {
-                                closeSocketQuietly();
+                            GenerationCleanupHookForTest hook = cleanupHookForTest;
+                            if (hook != null) {
+                                hook.beforeCleanup(generation, true);
+                            }
+                            closeOwnedSocket(readerSocket);
+                            if (!stopped && isCurrentGeneration(generation)) {
                                 writerRef.interrupt();
                             }
                         }
                     }
-                }, "MouseBridgeReader");
+                }, "MouseBridgeReader-" + generation);
                 readerThread.setDaemon(true);
                 readerThread.start();
 
-                while (!stopped && !Thread.currentThread().isInterrupted()) {
-                    String cmd = queue.take();
+                while (!stopped && isCurrentGeneration(generation)
+                        && !Thread.currentThread().isInterrupted()) {
+                    String cmd = cmdQueue.take();
+                    if (stopped || !isCurrentGeneration(generation)) {
+                        break;
+                    }
                     out.write(cmd);
                     out.write('\n');
                     out.flush();
                 }
             } catch (Throwable t) {
-                if (!stopped) {
+                if (!stopped && isCurrentGeneration(generation)) {
                     Diag.error("BridgeClient", "worker connection error", t);
-                }
-                if (!stopped
-                        && status != Status.SECURITY_BLOCKED
-                        && status != Status.OUTDATED_DAEMON
-                        && status != Status.AUTH_FAILED) {
-                    updateStatus(Status.DISCONNECTED, "");
+                    if (status != Status.SECURITY_BLOCKED
+                            && status != Status.OUTDATED_DAEMON
+                            && status != Status.AUTH_FAILED) {
+                        updateStatus(generation, Status.DISCONNECTED, "");
+                    }
                 }
             } finally {
-                closeSocketQuietly();
+                GenerationCleanupHookForTest hook = cleanupHookForTest;
+                if (hook != null) {
+                    hook.beforeCleanup(generation, false);
+                }
+                closeOwnedSocket(ownedSocket);
                 if (readerThread != null) {
                     readerThread.interrupt();
                 }
-                if (!stopped && isBridgeConnected()) {
-                    updateStatus(Status.DISCONNECTED, "");
+                if (!stopped && isCurrentGeneration(generation) && isBridgeConnected()) {
+                    updateStatus(generation, Status.DISCONNECTED, "");
                 }
             }
         }

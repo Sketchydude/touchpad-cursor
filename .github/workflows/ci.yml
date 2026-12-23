@@ -35,7 +35,7 @@ jobs:
             yes | "${SDKMANAGER}" "build-tools;34.0.0" >/dev/null
           fi
 
-      - name: Run pure-Java unit & daemon loopback integration tests (-Xlint:all -Werror)
+      - name: Run pure-Java unit & loopback integration tests (-Xlint:all -Werror)
         run: |
           ANDROID_JAR="${ANDROID_HOME}/platforms/android-34/android.jar"
           mkdir -p build/test-classes
@@ -49,15 +49,24 @@ jobs:
             src/com/touchpadcursor/EvdevTouchTracker.java \
             src/com/touchpadcursor/LandscapeAutoController.java \
             src/com/touchpadcursor/BridgeAuthUtil.java \
+            src/com/touchpadcursor/AndroidInputBackend.java \
             src/com/touchpadcursor/MouseBridgeDaemon.java \
+            src/com/touchpadcursor/MouseBridgeClient.java \
+            src/com/touchpadcursor/SettingsUiModel.java \
             test/com/touchpadcursor/TouchpadUnitTests.java \
-            test/com/touchpadcursor/MouseBridgeDaemonTests.java
+            test/com/touchpadcursor/MouseBridgeDaemonTests.java \
+            test/com/touchpadcursor/MouseBridgeClientTests.java
           java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.TouchpadUnitTests
           java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.MouseBridgeDaemonTests
+          java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.MouseBridgeClientTests
 
-      - name: Build and verify APK (no Gradle, -Werror, clean working tree)
+      - name: Build and verify APK (no Gradle, -Werror, keystore guard, clean working tree)
         run: |
           chmod +x build.sh start-bridge.sh
+          if ./build.sh >/dev/null 2>&1; then
+            echo "ERROR: build.sh should fail when KEY_PASS is unset and --allow-dev-keystore is not passed" >&2
+            exit 1
+          fi
           KEYSTORE_FILE="/tmp/ci-ephemeral.jks" KEY_ALIAS="ci" KEY_PASS="ci-ephemeral-key-pass" ./build.sh
           rm -f /tmp/ci-ephemeral.jks
           if [[ -n "$(git status --porcelain)" ]]; then

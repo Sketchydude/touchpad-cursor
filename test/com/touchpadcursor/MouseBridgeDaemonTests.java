@@ -9,6 +9,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -33,10 +35,22 @@ public final class MouseBridgeDaemonTests {
         volatile float lastClickX = Float.NaN;
         volatile float lastClickY = Float.NaN;
         private long clockMs = 1000L;
+        private boolean autoTickClock = true;
+
+        synchronized void setFixedClockMs(long ms) {
+            autoTickClock = false;
+            clockMs = ms;
+        }
+
+        synchronized void advanceClockMs(long deltaMs) {
+            clockMs += deltaMs;
+        }
 
         @Override
         public synchronized long uptimeMillis() {
-            clockMs += 10L;
+            if (autoTickClock) {
+                clockMs += 10L;
+            }
             return clockMs;
         }
 
@@ -139,6 +153,9 @@ public final class MouseBridgeDaemonTests {
         testUnauthenticatedClientCannotDisplaceActiveClient();
         testCommandsPingUnknownMalformedArgsAndQuit();
         testSecondAuthenticatedClientCleanlyReplacesPrevious();
+        testConcurrentConnectStormNeverExceedsPendingSlotCap();
+        testAbruptClientResetDoesNotKillAcceptLoop();
+        testAuthRefreshSuppressedWhileActiveAndUsesExponentialBackoffWhenDisconnected();
 
         System.out.println("ALL " + passed + " DAEMON INTEGRATION TESTS PASSED.");
     }
@@ -407,6 +424,237 @@ public final class MouseBridgeDaemonTests {
             daemon.stopServer();
         }
         pass("testSecondAuthenticatedClientCleanlyReplacesPrevious");
+    }
+
+    private static void testConcurrentConnectStormNeverExceedsPendingSlotCap() throws Exception {
+        String token = BridgeAuthUtil.generateToken();
+        RecordingBackend backend = new RecordingBackend();
+        MouseBridgeDaemon daemon = MouseBridgeDaemon.createForTest(0, token, backend, true, sampleSpec());
+        int port = daemon.startServerAsync();
+        final int stormSize = 24;
+        final CountDownLatch ready = new CountDownLatch(stormSize);
+        final CountDownLatch go = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(stormSize);
+        final List<Socket> opened = new ArrayList<>();
+        final Object listLock = new Object();
+
+        try {
+            for (int i = 0; i < stormSize; i++) {
+                Thread t = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        ready.countDown();
+                        try {
+                            go.await(3, TimeUnit.SECONDS);
+                            Socket s = new Socket();
+                            s.connect(new InetSocketAddress(MouseBridgeDaemon.BIND_HOST, port), 1000);
+                            s.setSoTimeout(300);
+                            synchronized (listLock) {
+                                opened.add(s);
+                            }
+                            try {
+                                BufferedInputStream in = new BufferedInputStream(s.getInputStream(), 256);
+                                BridgeAuthUtil.readBoundedLine(in, BridgeAuthUtil.MAX_PROTOCOL_LINE_BYTES);
+                            } catch (IOException ignored) {
+                                // Expected for sockets rejected beyond MAX_PENDING_AUTH_HANDLERS.
+                            }
+                        } catch (Throwable ignored) {
+                            // Connection refused/reset under storm is expected for rejected clients.
+                        } finally {
+                            done.countDown();
+                        }
+                    }
+                }, "StormClient-" + i);
+                t.setDaemon(true);
+                t.start();
+            }
+
+            assertTrue(ready.await(3, TimeUnit.SECONDS), "all storm threads ready");
+            go.countDown();
+            assertTrue(done.await(5, TimeUnit.SECONDS), "storm finished cleanly");
+
+            int maxObserved = daemon.getMaxObservedPendingAuthForTest();
+            assertTrue(maxObserved > 0 && maxObserved <= MouseBridgeDaemon.MAX_PENDING_AUTH_HANDLERS,
+                    "pendingAuthHandlers must never exceed cap "
+                            + MouseBridgeDaemon.MAX_PENDING_AUTH_HANDLERS + ", observed=" + maxObserved);
+
+            // Close storm sockets and verify pending counter drains back to 0 and daemon still serves
+            synchronized (listLock) {
+                for (int i = 0; i < opened.size(); i++) {
+                    try {
+                        opened.get(i).close();
+                    } catch (Throwable ignored) {
+                        // Cleanup.
+                    }
+                }
+            }
+
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (daemon.getPendingAuthCountForTest() > 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(15L);
+            }
+            assertEq(0, daemon.getPendingAuthCountForTest(), "pending auth slots drain cleanly to 0");
+
+            try (TestClient legit = new TestClient(port, 1000)) {
+                legit.authenticate(token);
+                legit.sendLine("PING");
+                String resp = legit.readLine();
+                assertTrue(resp != null && resp.startsWith(MouseBridgeDaemon.PROTOCOL_V5_EVDEV_PREFIX),
+                        "legitimate client succeeds after concurrent connect storm");
+            }
+        } finally {
+            daemon.stopServer();
+        }
+        pass("testConcurrentConnectStormNeverExceedsPendingSlotCap");
+    }
+
+    private static void testAbruptClientResetDoesNotKillAcceptLoop() throws Exception {
+        String token = BridgeAuthUtil.generateToken();
+        RecordingBackend backend = new RecordingBackend();
+        MouseBridgeDaemon daemon = MouseBridgeDaemon.createForTest(0, token, backend, true, sampleSpec());
+        int port = daemon.startServerAsync();
+        try {
+            // Send a burst of immediate TCP RSTs (SO_LINGER=0) right after connect
+            for (int i = 0; i < 16; i++) {
+                Socket rst = new Socket();
+                try {
+                    rst.setSoLinger(true, 0);
+                    rst.connect(new InetSocketAddress(MouseBridgeDaemon.BIND_HOST, port), 1000);
+                } catch (IOException ignored) {
+                    // Peer may already close.
+                } finally {
+                    try {
+                        rst.close();
+                    } catch (IOException ignored) {
+                        // Cleanup.
+                    }
+                }
+            }
+
+            assertTrue(daemon.isRunningForTest(), "accept loop stays alive after TCP RST burst");
+
+            long drainDeadline = System.currentTimeMillis() + 1500L;
+            while (daemon.getPendingAuthCountForTest() > 0 && System.currentTimeMillis() < drainDeadline) {
+                Thread.sleep(10L);
+            }
+            assertEq(0, daemon.getPendingAuthCountForTest(),
+                    "abrupt TCP RST handlers release all pending-auth slots without leaking");
+
+            try (TestClient legit = new TestClient(port, 1000)) {
+                legit.authenticate(token);
+                legit.sendLine("PING");
+                String resp = legit.readLine();
+                assertTrue(resp != null && resp.startsWith(MouseBridgeDaemon.PROTOCOL_V5_EVDEV_PREFIX),
+                        "daemon continues serving legitimate clients after TCP RST burst");
+            }
+        } finally {
+            daemon.stopServer();
+        }
+        pass("testAbruptClientResetDoesNotKillAcceptLoop");
+    }
+
+    private static void testAuthRefreshSuppressedWhileActiveAndUsesExponentialBackoffWhenDisconnected()
+            throws Exception {
+        String token = BridgeAuthUtil.generateToken();
+        String wrongToken = BridgeAuthUtil.generateToken();
+        RecordingBackend backend = new RecordingBackend();
+        backend.setFixedClockMs(10_000L);
+        long[] testBackoff = new long[]{100L, 300L, 600L};
+        MouseBridgeDaemon daemon = MouseBridgeDaemon.createForTest(
+                0, token, backend, true, sampleSpec(), testBackoff);
+        int port = daemon.startServerAsync();
+        try {
+            // Part 1: While an authenticated client is active, failed rogue auth attempts MUST NOT
+            // trigger any auth-refresh broadcast (0 churn).
+            try (TestClient active = new TestClient(port, 1000)) {
+                active.authenticate(token);
+                assertTrue(daemon.hasActiveClientForTest(), "active client connected");
+
+                for (int i = 0; i < 5; i++) {
+                    sendWrongAuth(port, wrongToken);
+                    backend.advanceClockMs(1000L);
+                }
+                Thread.sleep(80L);
+                assertEq(0, backend.tokenDeliverCount.get(),
+                        "no token re-delivery broadcast while a legitimate client is active");
+            }
+
+            // Wait briefly for active client disconnect to clear activeSession
+            long waitActiveClear = System.currentTimeMillis() + 1000L;
+            while (daemon.hasActiveClientForTest() && System.currentTimeMillis() < waitActiveClear) {
+                Thread.sleep(10L);
+            }
+            assertTrue(!daemon.hasActiveClientForTest(), "active session cleared after disconnect");
+
+            // Part 2: Disconnected — exponential backoff {100ms, 300ms, 600ms}
+            // First failure triggers immediate delivery #1
+            sendWrongAuth(port, wrongToken);
+            waitForDeliverCount(backend, 1, 1000L);
+            assertEq(1, backend.tokenDeliverCount.get(), "first disconnected failure triggers delivery #1");
+
+            // Rapid burst within 50 ms (< 100 ms first backoff step) -> suppressed
+            backend.advanceClockMs(50L);
+            sendWrongAuth(port, wrongToken);
+            sendWrongAuth(port, wrongToken);
+            Thread.sleep(80L);
+            assertEq(1, backend.tokenDeliverCount.get(), "burst before 100 ms backoff suppressed");
+
+            // Advance past 100 ms -> triggers delivery #2
+            backend.advanceClockMs(60L);
+            sendWrongAuth(port, wrongToken);
+            waitForDeliverCount(backend, 2, 1000L);
+            assertEq(2, backend.tokenDeliverCount.get(), "delivery #2 allowed after 100 ms");
+
+            // Next backoff step is 300 ms: advancing only 200 ms must stay suppressed
+            backend.advanceClockMs(200L);
+            sendWrongAuth(port, wrongToken);
+            Thread.sleep(80L);
+            assertEq(2, backend.tokenDeliverCount.get(), "attempt at +200 ms suppressed by 300 ms step");
+
+            // Advance past 300 ms total -> triggers delivery #3
+            backend.advanceClockMs(120L);
+            sendWrongAuth(port, wrongToken);
+            waitForDeliverCount(backend, 3, 1000L);
+            assertEq(3, backend.tokenDeliverCount.get(), "delivery #3 allowed after 300 ms");
+
+            // Legitimate authentication resets backoff counter so future disconnected failure delivers immediately
+            try (TestClient legit = new TestClient(port, 1000)) {
+                legit.authenticate(token);
+            }
+            waitActiveClear = System.currentTimeMillis() + 1000L;
+            while (daemon.hasActiveClientForTest() && System.currentTimeMillis() < waitActiveClear) {
+                Thread.sleep(10L);
+            }
+            sendWrongAuth(port, wrongToken);
+            waitForDeliverCount(backend, 4, 1000L);
+            assertEq(4, backend.tokenDeliverCount.get(),
+                    "backoff resets after successful authentication");
+        } finally {
+            daemon.stopServer();
+        }
+        pass("testAuthRefreshSuppressedWhileActiveAndUsesExponentialBackoffWhenDisconnected");
+    }
+
+    private static void sendWrongAuth(int port, String wrongToken) throws IOException {
+        try (TestClient rogue = new TestClient(port, 1000)) {
+            String chal = rogue.readLine();
+            assertTrue(chal != null && chal.startsWith(MouseBridgeDaemon.AUTH_CHALLENGE_PREFIX),
+                    "rogue receives CHAL");
+            String serverNonce = chal.substring(MouseBridgeDaemon.AUTH_CHALLENGE_PREFIX.length()).trim();
+            String clientNonce = BridgeAuthUtil.generateNonce();
+            String badProof = BridgeAuthUtil.computeClientProof(wrongToken, serverNonce, clientNonce);
+            rogue.sendLine(MouseBridgeDaemon.AUTH2_CMD_PREFIX + clientNonce + " " + badProof);
+            assertTrue(MouseBridgeDaemon.AUTH_ERR_REPLY.equals(rogue.readLine()),
+                    "rogue receives ERR_AUTH");
+        }
+    }
+
+    private static void waitForDeliverCount(RecordingBackend backend, int expected, long timeoutMs)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (backend.tokenDeliverCount.get() < expected && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10L);
+        }
     }
 
     private static void pass(String name) {

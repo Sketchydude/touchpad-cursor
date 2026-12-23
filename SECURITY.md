@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| `3.6.x` (Protocol V5 — Mutual HMAC-SHA256) | Yes |
+| `3.6.x – 3.7.x` (Protocol V5 — Mutual HMAC-SHA256) | Yes |
 | `< 3.6.0` (Legacy unauthenticated V1–V4 bridge) | No — please upgrade and restart the daemon |
 
 ## Security Architecture & Threat Model
@@ -24,8 +24,8 @@ Touchpad Cursor is designed with strict least privilege and defense-in-depth:
 
 3. **Local DoS & Input Hardening**
    - All socket reads enforce a strict `256-byte` maximum line cap (`BridgeAuthUtil.readBoundedLine`), preventing unbounded `readLine()` OOM DoS attacks.
-   - Pending unauthenticated handshake slots are capped (`MAX_PENDING_AUTH_HANDLERS = 6`, `300 ms` timeout) and isolated from the authenticated client session.
-   - Token re-delivery via `am broadcast` is rate-limited (`10 s`) and triggered only on genuine `AUTH`/`AUTH2` protocol attempts.
+   - Pending unauthenticated handshake slots are atomically reserved and capped (`MAX_PENDING_AUTH_HANDLERS = 6`, `300 ms` timeout) and isolated from the authenticated client session; abrupt client TCP resets cannot tear down the accept loop.
+   - Token re-delivery via `am broadcast` on failed `AUTH`/`AUTH2` attempts is **suppressed entirely while a legitimate authenticated client is connected**, and when disconnected uses exponential backoff (`10 s → 60 s → 300 s`, reset upon successful authentication). On the app side, `BridgeAuthReceiver` skips `SharedPreferences.commit()` and reconnect churn when an unchanged token arrives while already connected, and debounces repeated unchanged-token reconnects (`500 ms`).
    - All numeric coordinates, display dimensions, rotations, and speed parameters are strictly validated against `NaN`/`Infinity` and sane bounds.
    - Per-gesture coordinate logging is disabled by default (`--verbose` opt-in only).
 

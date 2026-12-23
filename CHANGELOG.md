@@ -4,16 +4,23 @@ All notable changes to **Touchpad Cursor** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Generation-scoped reconnect isolation in `MouseBridgeClient`**: each `startOrReconnect()` / `shutdown()` increments a monotonic generation sequence (`connectionSeq`) with per-generation socket and command-queue ownership, preventing stale worker/reader threads from closing a newer generation's socket or overwriting `CONNECTED` with `DISCONNECTED` during rapid reconnects.
+- **Accept-loop resilience & atomic slot reservation in `MouseBridgeDaemon`**: replaced TOCTOU pending-auth check/increment with atomic `incrementAndGet()` reservation and wrapped per-client socket configuration + thread start inside `try/catch/finally` so abrupt client TCP resets (`RST`) cannot kill the accept loop or leak pending-auth slots.
+- **Eliminated unauthenticated auth-refresh broadcast churn**: `MouseBridgeDaemon` now suppresses unforced `auth-refresh` broadcasts whenever an authenticated client is already active and applies exponential backoff (`10 s → 60 s → 300 s`, reset on successful auth) when disconnected; `BridgeAuthReceiver` skips redundant `SharedPreferences.commit()` and reconnect calls when an unchanged token arrives while already connected, and debounces repeated unchanged-token reconnects (`500 ms`).
+
 ### Added
-- **Loopback integration test suite (`MouseBridgeDaemonTests`)**: 7 pure-JVM tests over real `127.0.0.1:0` sockets covering mutual HMAC-SHA256 handshake, wrong-HMAC rejection, >256-byte OOM framing rejection, 6-slot pending-auth cap without disrupting active sessions, malformed numeric argument rejection, `PING`/`QUIT`, and clean client replacement (#1).
-- **Extracted service state machine (`TouchpadSessionState`) & testing docs**: unit tests covering overlay visibility, keyboard-pause rules, notification states, Quick Settings tile states, and injection mode transitions, plus `docs/testing.md` and `docs/manual-test-checklist.md` (#2).
-- **Local in-memory diagnostic ring buffer (`Diag`)**: 200-entry RAM-only diagnostic trail (zero network telemetry, verbose opt-in, no tokens/coordinates/window text) with a **Copy log** button in Settings' collapsible technical details panel (#3).
-- **Accessibility permission rationale** in `SECURITY.md` and `TouchpadAccessibilityService.checkKeyboardVisibility()` explaining why `canRetrieveWindowContent="true"` is required for `getWindows()` on API 26+ alongside an audit grep proving node text is never read (#5).
+- **Client loopback integration test suite (`MouseBridgeClientTests`, 7 tests)**: pure-JVM loopback tests covering mutual HMAC-SHA256 handshake + click delivery, wrong-token `AUTH_FAILED`, rogue-server forged-HMAC rejection, legacy V4 `OUTDATED_DAEMON` detection, deterministic generation-scoped reconnect-race isolation, rapid 8× reconnect bursts, and incoming `P`/`E`/`SE` event validation.
+- **Daemon loopback integration test suite (`MouseBridgeDaemonTests`, 10 tests)**: pure-JVM tests over real `127.0.0.1:0` sockets covering mutual HMAC-SHA256 handshake, wrong-HMAC rejection, >256-byte OOM framing rejection, 6-slot cap under 24-connection storm, TCP RST burst resilience, active-client suppression + exponential backoff for auth-refresh broadcasts, malformed argument rejection, `PING`/`QUIT`, and clean client replacement.
+- **Extracted pure-Java UI & state models (`TouchpadSessionState`, `SettingsUiModel`)**: unit tests (32 total) covering overlay visibility, keyboard-pause rules, notification/Quick Settings tile states, slider conversions/clamping, drag-mode delay visibility, and all engine status card mappings, plus `docs/testing.md`, `docs/manual-test-checklist.md`, and `CONTRIBUTING.md`.
+- **Local in-memory diagnostic ring buffer (`Diag`)**: 200-entry RAM-only diagnostic trail (zero network telemetry, verbose opt-in, no tokens/coordinates/window text) with a **Copy log** button in Settings' collapsible technical details panel.
+- **Accessibility permission rationale** in `SECURITY.md` and `TouchpadAccessibilityService.checkKeyboardVisibility()` explaining why `canRetrieveWindowContent="true"` is required for `getWindows()` on API 26+ alongside an audit grep proving node text is never read.
 
 ### Changed
-- `build.sh` now enforces `javac --release 11 -Xlint:all -Werror` and no longer mutates tracked `AndroidManifest.xml` (version attributes injected cleanly at link time by `aapt2` from `version.properties`); CI verifies `git status --porcelain` stays clean after build (#7).
-- Updated stale Protocol V4 javadoc references across `src/` and `test/` to Protocol V5 (`AUTH2` / 300 ms) (#4).
-- Replaced unmeasured `120 FPS` marketing claims in READMEs, app strings, and repository description with accurate "up to your display's refresh rate" wording (#6).
+- **Hardened `build.sh` signing guard**: refuses to build when `KEY_PASS` is unset or matches the default development password unless `--allow-dev-keystore` is explicitly passed; prints the signing certificate's SHA-256 fingerprint on success; enforces `javac --release 11 -Xlint:all -Werror` without mutating tracked `AndroidManifest.xml` (verified in CI).
+- **Extracted `AndroidInputBackend`** from `MouseBridgeDaemon` into its own class and standardized `build.sh` and `start-bridge.sh` comments/messages to English.
+- Updated stale Protocol V4 javadoc references across `src/` and `test/` to Protocol V5 (`AUTH2` / 300 ms).
+- Aligned refresh-rate wording across READMEs, app strings, and javadocs to accurate `up to ~120 Hz (8 ms injection cap)` (`MIN_MOVE_INJECT_INTERVAL_MS = 8 ms`).
 
 ## [3.7.0] - Build 12
 

@@ -237,6 +237,7 @@ public final class TouchpadUnitTests {
         testBridgeAuthBoundedLineReaderPreventsOomDos();
         testDiagRingBufferCapAndVerboseGating();
         testTouchpadSessionStateLifecycleKeyboardNotificationAndTile();
+        testSettingsUiModelConversionsAndEngineCardStates();
 
         System.out.println("ALL " + passed + " TESTS PASSED.");
     }
@@ -1181,6 +1182,105 @@ public final class TouchpadUnitTests {
         assertTrue(st.getTileState() == TouchpadSessionState.TileState.SETUP,
                 "tile returns to SETUP on disconnect");
         pass("testTouchpadSessionStateLifecycleKeyboardNotificationAndTile");
+    }
+
+    private static void testSettingsUiModelConversionsAndEngineCardStates() {
+        // Sensitivity round-trip and clamping (0.3x .. 5.0x)
+        assertNear(0.3f, SettingsUiModel.progressToSensitivity(-10), 0.001f, "sensitivity lower clamp");
+        assertNear(0.3f, SettingsUiModel.progressToSensitivity(0), 0.001f, "sensitivity min");
+        assertNear(1.6f, SettingsUiModel.progressToSensitivity(13), 0.001f, "sensitivity default");
+        assertNear(5.0f, SettingsUiModel.progressToSensitivity(47), 0.001f, "sensitivity max");
+        assertNear(5.0f, SettingsUiModel.progressToSensitivity(999), 0.001f, "sensitivity upper clamp");
+        assertEq(0, SettingsUiModel.sensitivityToProgress(0.0f), "sensitivity progress lower clamp");
+        assertEq(13, SettingsUiModel.sensitivityToProgress(1.6f), "sensitivity progress default");
+        assertEq(47, SettingsUiModel.sensitivityToProgress(9.9f), "sensitivity progress upper clamp");
+        assertEq(13, SettingsUiModel.sensitivityToProgress(Float.NaN), "sensitivity NaN falls back to default");
+
+        // Scroll speed round-trip and clamping (0.2x .. 3.0x)
+        assertNear(0.2f, SettingsUiModel.progressToScrollSpeed(-5), 0.001f, "scroll lower clamp");
+        assertNear(1.0f, SettingsUiModel.progressToScrollSpeed(8), 0.001f, "scroll default");
+        assertNear(3.0f, SettingsUiModel.progressToScrollSpeed(28), 0.001f, "scroll max");
+        assertNear(3.0f, SettingsUiModel.progressToScrollSpeed(100), 0.001f, "scroll upper clamp");
+        assertEq(8, SettingsUiModel.scrollSpeedToProgress(1.0f), "scroll progress default");
+        assertEq(8, SettingsUiModel.scrollSpeedToProgress(Float.POSITIVE_INFINITY), "scroll Infinity default");
+
+        // Margin dp round-trip and clamping (4 .. 80 dp)
+        assertEq(4, SettingsUiModel.progressToMarginDp(-2), "margin lower clamp");
+        assertEq(24, SettingsUiModel.progressToMarginDp(20), "margin default");
+        assertEq(80, SettingsUiModel.progressToMarginDp(999), "margin upper clamp");
+        assertEq(0, SettingsUiModel.marginDpToProgress(0), "margin progress lower clamp");
+        assertEq(20, SettingsUiModel.marginDpToProgress(24), "margin progress default");
+        assertEq(76, SettingsUiModel.marginDpToProgress(200), "margin progress upper clamp");
+
+        // Double-tap click delay round-trip and clamping (0 .. 350 ms, step 10)
+        assertEq(0, SettingsUiModel.progressToDoubleTapDelayMs(-1), "delay lower clamp");
+        assertEq(180, SettingsUiModel.progressToDoubleTapDelayMs(18), "delay default");
+        assertEq(350, SettingsUiModel.progressToDoubleTapDelayMs(35), "delay max");
+        assertEq(350, SettingsUiModel.progressToDoubleTapDelayMs(99), "delay upper clamp");
+        assertEq(18, SettingsUiModel.doubleTapDelayMsToProgress(180), "delay progress default");
+        assertEq(0, SettingsUiModel.doubleTapDelayMsToProgress(-50), "delay progress lower clamp");
+        assertEq(35, SettingsUiModel.doubleTapDelayMsToProgress(999), "delay progress upper clamp");
+
+        // Drag mode visibility for double-tap delay slider
+        assertTrue(SettingsUiModel.isDoubleTapDelayVisible(TouchpadPrefs.DRAG_MODE_DOUBLE_TAP_HOLD),
+                "delay visible for double_tap_hold");
+        assertTrue(!SettingsUiModel.isDoubleTapDelayVisible(TouchpadPrefs.DRAG_MODE_SINGLE_HOLD),
+                "delay hidden for single_hold");
+
+        // Auto-reconnect on resume logic
+        assertTrue(!SettingsUiModel.shouldAutoReconnectOnResume(false, MouseBridgeClient.Status.DISCONNECTED),
+                "no auto-reconnect when service stopped");
+        assertTrue(!SettingsUiModel.shouldAutoReconnectOnResume(true, MouseBridgeClient.Status.CONNECTED),
+                "no auto-reconnect when already CONNECTED");
+        assertTrue(SettingsUiModel.shouldAutoReconnectOnResume(true, MouseBridgeClient.Status.DISCONNECTED),
+                "auto-reconnect when running and DISCONNECTED");
+        assertTrue(SettingsUiModel.shouldAutoReconnectOnResume(true, MouseBridgeClient.Status.AUTH_FAILED),
+                "auto-reconnect when running and AUTH_FAILED");
+
+        // Engine card state mapping for every (serviceRunning, bridgeStatus) combination
+        SettingsUiModel.EngineCardState cPending =
+                SettingsUiModel.resolveEngineCard(false, MouseBridgeClient.Status.CONNECTED);
+        assertTrue(cPending.kind == SettingsUiModel.EngineCardKind.SERVICE_PENDING
+                && cPending.tone == SettingsUiModel.CardTone.INFO
+                && cPending.showBridgeActions, "service stopped -> SERVICE_PENDING");
+
+        SettingsUiModel.EngineCardState cOk =
+                SettingsUiModel.resolveEngineCard(true, MouseBridgeClient.Status.CONNECTED);
+        assertTrue(cOk.kind == SettingsUiModel.EngineCardKind.BRIDGE_V5_EVDEV
+                && cOk.tone == SettingsUiModel.CardTone.OK
+                && !cOk.showBridgeActions, "CONNECTED -> BRIDGE_V5_EVDEV hides actions");
+
+        SettingsUiModel.EngineCardState cNoEvdev =
+                SettingsUiModel.resolveEngineCard(true, MouseBridgeClient.Status.CONNECTED_NO_EVDEV);
+        assertTrue(cNoEvdev.kind == SettingsUiModel.EngineCardKind.BRIDGE_NO_EVDEV
+                && cNoEvdev.tone == SettingsUiModel.CardTone.WARN
+                && cNoEvdev.showBridgeActions, "CONNECTED_NO_EVDEV -> WARN");
+
+        SettingsUiModel.EngineCardState cOutdated =
+                SettingsUiModel.resolveEngineCard(true, MouseBridgeClient.Status.OUTDATED_DAEMON);
+        assertTrue(cOutdated.kind == SettingsUiModel.EngineCardKind.BRIDGE_OUTDATED
+                && cOutdated.tone == SettingsUiModel.CardTone.WARN
+                && cOutdated.showBridgeActions, "OUTDATED_DAEMON -> WARN");
+
+        SettingsUiModel.EngineCardState cAuth =
+                SettingsUiModel.resolveEngineCard(true, MouseBridgeClient.Status.AUTH_FAILED);
+        assertTrue(cAuth.kind == SettingsUiModel.EngineCardKind.BRIDGE_AUTH_FAILED
+                && cAuth.tone == SettingsUiModel.CardTone.WARN
+                && cAuth.showBridgeActions, "AUTH_FAILED -> WARN");
+
+        SettingsUiModel.EngineCardState cSec =
+                SettingsUiModel.resolveEngineCard(true, MouseBridgeClient.Status.SECURITY_BLOCKED);
+        assertTrue(cSec.kind == SettingsUiModel.EngineCardKind.BRIDGE_SECURITY_BLOCKED
+                && cSec.tone == SettingsUiModel.CardTone.WARN
+                && cSec.showBridgeActions, "SECURITY_BLOCKED -> WARN");
+
+        SettingsUiModel.EngineCardState cFallback =
+                SettingsUiModel.resolveEngineCard(true, MouseBridgeClient.Status.DISCONNECTED);
+        assertTrue(cFallback.kind == SettingsUiModel.EngineCardKind.FALLBACK_SPLIT_HOLE
+                && cFallback.tone == SettingsUiModel.CardTone.INFO
+                && cFallback.showBridgeActions, "DISCONNECTED -> FALLBACK_SPLIT_HOLE");
+
+        pass("testSettingsUiModelConversionsAndEngineCardStates");
     }
 
     private static boolean feedRaw(EvdevTouchTracker tracker, int recSize, int type, int code, int value) {

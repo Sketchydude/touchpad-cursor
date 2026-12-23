@@ -22,7 +22,7 @@
     <string name="injection_mode_no_evdev_note">The V5 daemon is connected and authenticated for instant clicks and smooth scroll on release, but could not read /dev/input/eventX on this device (simultaneous drag unavailable).</string>
     <string name="injection_mode_outdated_note">An older daemon instance (without V5 mutual auth) is still running on this device. Copy and run the ADB command below (it stops the old process and starts V5), then tap Reconnect.</string>
     <string name="injection_mode_auth_failed_note">The V5 daemon rejected the handshake because the session token changed or has not synced yet. Tap Reconnect or restart the daemon via ADB below to re-deliver the token.</string>
-    <string name="injection_mode_split_note">Clicks and scrolling work without ADB. For simultaneous live drag and pixel-exact continuous scrolling at up to your display\'s refresh rate, start the V5 Engine via ADB below (1 command, keeps running after unplugging USB):</string>
+    <string name="injection_mode_split_note">Clicks and scrolling work without ADB. For simultaneous live drag and pixel-exact continuous scrolling at up to ~120 Hz (8 ms injection cap), start the V5 Engine via ADB below (1 command, keeps running after unplugging USB):</string>
     <string name="injection_mode_security_note">On Xiaomi / HyperOS, enable \"USB debugging (Security settings)\" in Developer options to allow event injection (same toggle required by scrcpy), then tap Reconnect.</string>
 
     <string name="btn_copy_adb_cmd">Copy ADB command</string>
