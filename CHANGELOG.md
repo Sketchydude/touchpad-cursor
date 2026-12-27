@@ -2,7 +2,7 @@
 
 All notable changes to **Touchpad Cursor** are documented in this file.
 
-## [Unreleased]
+## [3.7.1] - Build 13
 
 ### Fixed
 - **Generation-scoped reconnect isolation in `MouseBridgeClient`**: each `startOrReconnect()` / `shutdown()` increments a monotonic generation sequence (`connectionSeq`) with per-generation socket and command-queue ownership, preventing stale worker/reader threads from closing a newer generation's socket or overwriting `CONNECTED` with `DISCONNECTED` during rapid reconnects.
