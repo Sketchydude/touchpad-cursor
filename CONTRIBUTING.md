@@ -13,8 +13,8 @@ Thank you for your interest in contributing! Touchpad Cursor is intentionally mi
 
 ## Local Development Workflow
 
-1. **Run all 49 automated tests (unit + daemon loopback + client loopback):**
-   See [`docs/testing.md`](docs/testing.md#running-all-automated-tests-locally-49-tests-total) for the exact `javac` / `java` command.
+1. **Run all 54 automated tests (unit + daemon loopback + client loopback):**
+   See [`docs/testing.md`](docs/testing.md#running-all-54-automated-tests-locally) for the exact `javac` / `java` command.
 2. **Build a local development APK:**
    ```bash
    ./build.sh --allow-dev-keystore

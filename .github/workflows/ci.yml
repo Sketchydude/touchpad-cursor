@@ -45,10 +45,13 @@ jobs:
             src/com/touchpadcursor/InjectionMode.java \
             src/com/touchpadcursor/Diag.java \
             src/com/touchpadcursor/TouchpadSessionState.java \
+            src/com/touchpadcursor/MultiFingerGestureTracker.java \
             src/com/touchpadcursor/GestureEngine.java \
             src/com/touchpadcursor/EvdevTouchTracker.java \
             src/com/touchpadcursor/LandscapeAutoController.java \
             src/com/touchpadcursor/BridgeAuthUtil.java \
+            src/com/touchpadcursor/BridgeProtocol.java \
+            src/com/touchpadcursor/EvdevSessionController.java \
             src/com/touchpadcursor/AndroidInputBackend.java \
             src/com/touchpadcursor/MouseBridgeDaemon.java \
             src/com/touchpadcursor/MouseBridgeClient.java \
@@ -60,11 +63,22 @@ jobs:
           java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.MouseBridgeDaemonTests
           java -cp "build/test-classes:${ANDROID_JAR}" com.touchpadcursor.MouseBridgeClientTests
 
-      - name: Build and verify APK (no Gradle, -Werror, keystore guard, clean working tree)
+      - name: Build and verify APK (no Gradle, -Werror, keystore guards, clean working tree)
         run: |
           chmod +x build.sh start-bridge.sh
           if ./build.sh >/dev/null 2>&1; then
             echo "ERROR: build.sh should fail when KEY_PASS is unset and --allow-dev-keystore is not passed" >&2
+            exit 1
+          fi
+          if KEY_PASS="touchpadcursor123" ./build.sh >/dev/null 2>&1; then
+            echo "ERROR: build.sh should reject the default dev password without --allow-dev-keystore" >&2
+            exit 1
+          fi
+          KEYSTORE_FILE="/tmp/ci-dev-ephemeral.jks" ./build.sh --allow-dev-keystore
+          rm -f /tmp/ci-dev-ephemeral.jks
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "ERROR: build.sh --allow-dev-keystore dirtied tracked files:" >&2
+            git status --short >&2
             exit 1
           fi
           KEYSTORE_FILE="/tmp/ci-ephemeral.jks" KEY_ALIAS="ci" KEY_PASS="ci-ephemeral-key-pass" ./build.sh
@@ -74,3 +88,35 @@ jobs:
             git status --short >&2
             exit 1
           fi
+
+      - name: Verify documentation relative links and image paths
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          docs = [
+              "README.md",
+              "README.pt-BR.md",
+              "README.es.md",
+              "SECURITY.md",
+              "CONTRIBUTING.md",
+              "docs/testing.md",
+              "docs/manual-test-checklist.md",
+          ]
+          missing = []
+          for md in docs:
+              with open(md, encoding="utf-8") as f:
+                  text = f.read()
+              targets = re.findall(r"\]\(([^)#]+)", text) + re.findall(r'src="([^"]+)"', text)
+              base = os.path.dirname(md)
+              for t in targets:
+                  if t.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  p = os.path.normpath(os.path.join(base, t))
+                  if not os.path.exists(p):
+                      missing.append((md, t, p))
+          if missing:
+              for md, t, p in missing:
+                  print(f"BROKEN LINK in {md}: {t} -> {p}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: all relative links and images verified across {len(docs)} docs.")
+          PY

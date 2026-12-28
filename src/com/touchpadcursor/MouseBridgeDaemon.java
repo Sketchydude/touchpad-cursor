@@ -1,11 +1,10 @@
 package com.touchpadcursor;
 
-import android.view.MotionEvent;
-
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -17,7 +16,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -38,9 +36,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *     3. Server -> Client: {@link #AUTH2_OK_PREFIX} + 64-hex serverHmac (or {@link #AUTH_ERR_REPLY})
  * - The raw 256-bit token never crosses the TCP socket. Unauthenticated/rogue local apps are
  *   rejected immediately with {@link #AUTH_ERR_REPLY} and cannot displace an active session.
- * - Reads the physical touchscreen directly from Linux kernel `/dev/input/eventX` and injects clean
- *   single-pointer ACTION_DOWN -> ACTION_MOVE -> ACTION_UP streams (deviceId=-1) at up to ~120 Hz
- *   ({@link #MIN_MOVE_INJECT_INTERVAL_MS} = 8 ms throttle).
+ * - Delegates evdev live drag/scroll state to {@link EvdevSessionController} (up to ~120 Hz /
+ *   8 ms cap) and command parsing/bounds validation to {@link BridgeProtocol}.
  */
 public final class MouseBridgeDaemon {
 
@@ -57,6 +54,11 @@ public final class MouseBridgeDaemon {
         boolean injectTouchEvent(
                 long downTime, long eventTime, int action, float x, float y, float pressure);
         void deliverAuthToken(String reason, String token);
+    }
+
+    /** Injectable client-socket setup seam so per-client setup exceptions can be tested deterministically. */
+    interface ClientSocketConfigurer {
+        void configure(Socket client) throws IOException;
     }
 
     public static final String BIND_HOST = "127.0.0.1";
@@ -79,88 +81,42 @@ public final class MouseBridgeDaemon {
     static final long[] TOKEN_REDELIVERY_BACKOFF_MS = new long[]{10_000L, 60_000L, 300_000L};
 
     private static final int MAX_CONCURRENT_ASYNC_OPS = 2;
+    private static final int MAX_CONSECUTIVE_ACCEPT_ERRORS = 10;
+    private static final long ACCEPT_ERROR_BACKOFF_MS = 50L;
 
-    private static final float MIN_COORD_BOUND = -10000f;
-    private static final float MAX_COORD_BOUND = 20000f;
-    private static final int MAX_DISPLAY_DIM = 16384;
-
-    private static final long MIN_MOVE_INJECT_INTERVAL_MS = 8L; // ~120 Hz cap
-    private static final float MIN_SCROLL_COMMIT_TRAVEL_PX = 18f;
-
-    private static final int SESSION_NONE = 0;
-    private static final int SESSION_DRAG = 1;
-    private static final int SESSION_SCROLL = 2;
+    private static final ClientSocketConfigurer DEFAULT_SOCKET_CONFIGURER =
+            new ClientSocketConfigurer() {
+                @Override
+                public void configure(Socket client) throws IOException {
+                    client.setTcpNoDelay(true);
+                }
+            };
 
     private final boolean verbose;
     private final int bindPort;
     private final String sessionAuthToken;
     private final DaemonBackend backend;
     private final long[] redeliveryBackoffMs;
+    private final EvdevSessionController evdevSession;
+
     private final AtomicInteger pendingAuthHandlers = new AtomicInteger(0);
     private final AtomicInteger maxObservedPendingAuth = new AtomicInteger(0);
     private final AtomicInteger activeAsyncOps = new AtomicInteger(0);
     private final AtomicInteger clientSeq = new AtomicInteger(0);
+
     private final Object tokenDeliverLock = new Object();
     private long lastTokenDeliverMs = -1L;
     private int consecutiveAuthRefreshCount = 0;
 
     private volatile ServerSocket serverSocket = null;
+    private volatile ClientSocketConfigurer clientSocketConfigurer = DEFAULT_SOCKET_CONFIGURER;
 
     // Bidirectional authenticated client socket output (protected by clientOutLock)
     private final Object clientOutLock = new Object();
     private Socket activeClientSocket = null;
     private BufferedWriter activeClientOut = null;
 
-    // Kernel evdev touchscreen state (protected by evdevLock)
-    private final Object evdevLock = new Object();
-    private volatile boolean evdevReady = false;
-    private EvdevTouchTracker.DeviceSpec evdevSpec = null;
-    private EvdevTouchTracker evdevTracker = null;
     private int evdevRecordSize = EvdevTouchTracker.RECORD_SIZE_64;
-    private final float[] tmpScreenDelta = new float[2];
-    private final int[] tmpActiveSlots = new int[4];
-
-    // Active evdev-tracked drag/scroll session (guarded by evdevLock)
-    private int sessionMode = SESSION_NONE;
-    private long sessionDownTimeMs = 0L;
-    private long lastMoveInjectMs = 0L;
-    private int sessionMoveCount = 0;
-    private int sessionReanchorCount = 0;
-
-    // Shared display parameters for current session
-    private int sessScreenW = 1080;
-    private int sessScreenH = 2400;
-    private int sessRotation = 0;
-
-    // Live Drag session state
-    private int dragSlot = -1;
-    private int dragLastRawX = 0;
-    private int dragLastRawY = 0;
-    private float dragCursorX = 0f;
-    private float dragCursorY = 0f;
-    private float dragSensitivity = 1.6f;
-    private boolean dragDirty = false;
-
-    // Live Scroll session state
-    private int scrollSlot0 = -1;
-    private int scrollSlot1 = -1;
-    private float scrollLastMidRawX = 0f;
-    private float scrollLastMidRawY = 0f;
-    private float scrollAnchorX = 0f;
-    private float scrollAnchorY = 0f;
-    private float scrollVirtualX = 0f;
-    private float scrollVirtualY = 0f;
-    private float scrollSpeed = 1.0f;
-    private boolean scrollInvert = false;
-    private boolean scrollHorizontal = false;
-    private float scrollSafeLeft = 48f;
-    private float scrollSafeRight = 1032f;
-    private float scrollSafeTop = 48f;
-    private float scrollSafeBottom = 2352f;
-    private float scrollPendingDx = 0f;
-    private float scrollPendingDy = 0f;
-    private float scrollTotalTravelPx = 0f;
-
     private volatile boolean running = true;
 
     public static void main(String[] args) {
@@ -197,6 +153,15 @@ public final class MouseBridgeDaemon {
         this.redeliveryBackoffMs = (redeliveryBackoffMs != null && redeliveryBackoffMs.length > 0)
                 ? redeliveryBackoffMs
                 : TOKEN_REDELIVERY_BACKOFF_MS;
+        this.evdevSession = new EvdevSessionController(
+                backend,
+                new EvdevSessionController.LineSender() {
+                    @Override
+                    public void sendLine(String line) {
+                        sendClientLine(line);
+                    }
+                },
+                verbose);
     }
 
     /** Package-private factory for loopback integration tests on a plain JVM (bindPort=0 for ephemeral). */
@@ -220,17 +185,17 @@ public final class MouseBridgeDaemon {
         MouseBridgeDaemon d = new MouseBridgeDaemon(
                 false, bindPort, sessionAuthToken, backend, redeliveryBackoffMs);
         if (evdevReady && evdevSpec != null) {
-            synchronized (d.evdevLock) {
-                d.evdevSpec = evdevSpec;
-                d.evdevTracker = new EvdevTouchTracker(evdevSpec);
-                d.evdevReady = true;
-            }
+            d.evdevSession.attachEvdevDevice(evdevSpec, new EvdevTouchTracker(evdevSpec));
         }
         return d;
     }
 
+    void setClientSocketConfigurerForTest(ClientSocketConfigurer configurer) {
+        this.clientSocketConfigurer = configurer != null ? configurer : DEFAULT_SOCKET_CONFIGURER;
+    }
+
     /** Binds the loopback socket synchronously and starts the accept loop on a daemon thread. */
-    int startServerAsync() throws java.io.IOException {
+    int startServerAsync() throws IOException {
         InetAddress loopback = InetAddress.getByName(BIND_HOST);
         final ServerSocket server = new ServerSocket();
         server.setReuseAddress(true);
@@ -266,13 +231,7 @@ public final class MouseBridgeDaemon {
             activeClientSocket = null;
             activeClientOut = null;
         }
-        if (active != null) {
-            try {
-                active.close();
-            } catch (Throwable ignored) {
-                // Cleanup path: client socket may already be closed.
-            }
-        }
+        closeSocketQuietly(active);
     }
 
     int getPendingAuthCountForTest() {
@@ -338,16 +297,30 @@ public final class MouseBridgeDaemon {
     }
 
     private void runAcceptLoop(ServerSocket server) {
+        int consecutiveAcceptErrors = 0;
         try {
-            while (running) {
+            while (running && !server.isClosed()) {
                 final Socket client;
                 try {
                     client = server.accept();
+                    consecutiveAcceptErrors = 0;
                 } catch (Throwable acceptErr) {
-                    if (running) {
-                        System.err.println("MouseBridgeDaemon accept error: " + acceptErr);
+                    if (!running || server.isClosed()) {
+                        break;
                     }
-                    break;
+                    consecutiveAcceptErrors++;
+                    System.err.println("MouseBridgeDaemon transient accept error (#"
+                            + consecutiveAcceptErrors + "): " + acceptErr);
+                    if (consecutiveAcceptErrors >= MAX_CONSECUTIVE_ACCEPT_ERRORS) {
+                        break;
+                    }
+                    try {
+                        Thread.sleep(ACCEPT_ERROR_BACKOFF_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    continue;
                 }
 
                 // Atomic slot reservation prevents TOCTOU overshoot under concurrent connects.
@@ -360,10 +333,10 @@ public final class MouseBridgeDaemon {
                 recordMaxPendingAuth(reserved);
 
                 // Isolate per-client setup errors (e.g. client RST before setTcpNoDelay) so a
-                // single abrupt peer can never kill the daemon's accept loop.
+                // single abrupt peer can never kill the daemon's accept loop or leak a slot.
                 boolean handedOff = false;
                 try {
-                    client.setTcpNoDelay(true);
+                    clientSocketConfigurer.configure(client);
                     Thread handler = new Thread(new Runnable() {
                         @Override
                         public void run() {
@@ -441,11 +414,7 @@ public final class MouseBridgeDaemon {
             final EvdevTouchTracker.DeviceSpec spec = candidates.get(i);
             try {
                 final FileInputStream fis = new FileInputStream(spec.path);
-                synchronized (evdevLock) {
-                    evdevSpec = spec;
-                    evdevTracker = new EvdevTouchTracker(spec);
-                    evdevReady = true;
-                }
+                evdevSession.attachEvdevDevice(spec, new EvdevTouchTracker(spec));
                 System.out.println("Evdev READY: " + spec + " recordSize=" + evdevRecordSize);
 
                 Thread reader = new Thread(new Runnable() {
@@ -518,12 +487,7 @@ public final class MouseBridgeDaemon {
                 int total = carry + n;
                 int offset = 0;
                 while (offset + recSize <= total) {
-                    synchronized (evdevLock) {
-                        if (evdevTracker != null
-                                && evdevTracker.processRawRecord(buf, offset, recSize)) {
-                            onEvdevFrameLocked();
-                        }
-                    }
+                    evdevSession.processRawRecord(buf, offset, recSize);
                     offset += recSize;
                 }
                 carry = total - offset;
@@ -536,19 +500,18 @@ public final class MouseBridgeDaemon {
                 System.err.println("EvdevTouchReader stopped on " + path + ": " + t);
             }
         } finally {
-            evdevReady = false;
-            cancelActiveEvdevSession(true);
+            evdevSession.detachEvdevAndCancel();
         }
     }
 
     private void deliverAuthTokenAsync(final String reason, boolean force) {
-        if (!force && hasActiveClientForTest()) {
-            // An authenticated Touchpad Cursor client is already active and clearly holds the
-            // session token. Suppress unauthenticated auth-refresh broadcasts to prevent churn.
-            return;
-        }
-        long now = backend.uptimeMillis();
         synchronized (tokenDeliverLock) {
+            if (!force && hasActiveClientForTest()) {
+                // An authenticated Touchpad Cursor client is already active and clearly holds the
+                // session token. Suppress unauthenticated auth-refresh broadcasts to prevent churn.
+                return;
+            }
+            long now = backend.uptimeMillis();
             if (!force) {
                 if (lastTokenDeliverMs >= 0L) {
                     int step = Math.min(consecutiveAuthRefreshCount, redeliveryBackoffMs.length - 1);
@@ -626,10 +589,6 @@ public final class MouseBridgeDaemon {
 
             // 3. Release pending-auth slot immediately so an active client never blocks handshakes.
             authenticated = true;
-            synchronized (tokenDeliverLock) {
-                consecutiveAuthRefreshCount = 0;
-                lastTokenDeliverMs = -1L;
-            }
             if (pendingSlotHeld) {
                 pendingSlotHeld = false;
                 pendingAuthHandlers.decrementAndGet();
@@ -643,18 +602,18 @@ public final class MouseBridgeDaemon {
             }
 
             Socket previousSocket;
-            synchronized (clientOutLock) {
-                previousSocket = activeClientSocket;
-                activeClientSocket = s;
-                activeClientOut = out;
+            synchronized (tokenDeliverLock) {
+                synchronized (clientOutLock) {
+                    previousSocket = activeClientSocket;
+                    activeClientSocket = s;
+                    activeClientOut = out;
+                }
+                consecutiveAuthRefreshCount = 0;
+                lastTokenDeliverMs = -1L;
             }
             if (previousSocket != null && previousSocket != s) {
-                cancelActiveEvdevSession(false);
-                try {
-                    previousSocket.close();
-                } catch (Throwable ignored) {
-                    // Cleanup path: displaced client socket may already be closed.
-                }
+                evdevSession.cancelActiveSession(false);
+                closeSocketQuietly(previousSocket);
             }
 
             sendClientLine(AUTH2_OK_PREFIX + serverMac);
@@ -689,7 +648,7 @@ public final class MouseBridgeDaemon {
                     }
                 }
                 if (wasActive) {
-                    cancelActiveEvdevSession(false);
+                    evdevSession.cancelActiveSession(false);
                 }
             }
         }
@@ -722,9 +681,10 @@ public final class MouseBridgeDaemon {
                 if (!ok) {
                     return "ERR_INJECT";
                 }
-                if (evdevReady && evdevSpec != null) {
-                    return PROTOCOL_V5_EVDEV_PREFIX + " " + evdevSpec.path
-                            + " " + evdevSpec.spanX() + "x" + evdevSpec.spanY();
+                EvdevTouchTracker.DeviceSpec spec = evdevSession.getEvdevSpec();
+                if (evdevSession.isEvdevReady() && spec != null) {
+                    return PROTOCOL_V5_EVDEV_PREFIX + " " + spec.path
+                            + " " + spec.spanX() + "x" + spec.spanY();
                 }
                 return PROTOCOL_V5_BRIDGE_ONLY;
             }
@@ -742,15 +702,18 @@ public final class MouseBridgeDaemon {
             }
             // Instant click when 0 fingers are down: C <x> <y>
             if ("C".equals(cmd) && parts.length >= 3) {
-                cancelActiveEvdevSession(false);
-                backend.injectTouchClick(parseCoord(parts[1]), parseCoord(parts[2]), 12L);
+                evdevSession.cancelActiveSession(false);
+                backend.injectTouchClick(
+                        BridgeProtocol.parseCoord(parts[1]),
+                        BridgeProtocol.parseCoord(parts[2]),
+                        12L);
                 return null;
             }
             // Context-menu long-press when 0 fingers are down: R <x> <y>
             if ("R".equals(cmd) && parts.length >= 3) {
-                cancelActiveEvdevSession(false);
-                final float x = parseCoord(parts[1]);
-                final float y = parseCoord(parts[2]);
+                evdevSession.cancelActiveSession(false);
+                final float x = BridgeProtocol.parseCoord(parts[1]);
+                final float y = BridgeProtocol.parseCoord(parts[2]);
                 if (activeAsyncOps.incrementAndGet() > MAX_CONCURRENT_ASYNC_OPS) {
                     activeAsyncOps.decrementAndGet();
                     return null;
@@ -773,12 +736,8 @@ public final class MouseBridgeDaemon {
             }
             // Smooth fallback swipe (used if evdev is unavailable): SW <sx> <sy> <ex> <ey> <durMs>
             if ("SW".equals(cmd) && parts.length >= 6) {
-                cancelActiveEvdevSession(false);
-                final float sx = parseCoord(parts[1]);
-                final float sy = parseCoord(parts[2]);
-                final float ex = parseCoord(parts[3]);
-                final float ey = parseCoord(parts[4]);
-                final long dur = Math.max(120L, Math.min(800L, Long.parseLong(parts[5])));
+                evdevSession.cancelActiveSession(false);
+                final BridgeProtocol.SwipeArgs sw = BridgeProtocol.parseSwipeArgs(parts);
                 if (activeAsyncOps.incrementAndGet() > MAX_CONCURRENT_ASYNC_OPS) {
                     activeAsyncOps.decrementAndGet();
                     return null;
@@ -787,7 +746,7 @@ public final class MouseBridgeDaemon {
                     @Override
                     public void run() {
                         try {
-                            backend.injectSmoothSwipe(sx, sy, ex, ey, dur);
+                            backend.injectSmoothSwipe(sw.startX, sw.startY, sw.endX, sw.endY, sw.durationMs);
                         } catch (Throwable err) {
                             System.err.println("BridgeSwipe error: " + err.getClass().getSimpleName());
                         } finally {
@@ -802,36 +761,19 @@ public final class MouseBridgeDaemon {
             // Start Evdev-Tracked Live Drag:
             // ED <cursorX> <cursorY> <screenW> <screenH> <rotation> <sensitivity>
             if ("ED".equals(cmd) && parts.length >= 7) {
-                startEvdevDrag(
-                        parseCoord(parts[1]),
-                        parseCoord(parts[2]),
-                        parseDisplayDim(parts[3]),
-                        parseDisplayDim(parts[4]),
-                        parseRotation(parts[5]),
-                        clamp(parseFiniteFloat(parts[6]), 0.1f, 10.0f));
+                evdevSession.startDrag(BridgeProtocol.parseDragStartArgs(parts));
                 return null;
             }
             // Start Evdev-Tracked Live 2-Finger Scroll:
             // ES <anchorX> <anchorY> <screenW> <screenH> <rotation> <scrollSpeed>
             //    <invert:0|1> <axis:0=V|1=H> <safeInsetPx> <initDx> <initDy>
             if ("ES".equals(cmd) && parts.length >= 12) {
-                startEvdevScroll(
-                        parseCoord(parts[1]),
-                        parseCoord(parts[2]),
-                        parseDisplayDim(parts[3]),
-                        parseDisplayDim(parts[4]),
-                        parseRotation(parts[5]),
-                        clamp(parseFiniteFloat(parts[6]), 0.1f, 10.0f),
-                        "1".equals(parts[7]),
-                        "1".equals(parts[8]),
-                        clamp(parseFiniteFloat(parts[9]), 0f, 2000f),
-                        clamp(parseFiniteFloat(parts[10]), -2000f, 2000f),
-                        clamp(parseFiniteFloat(parts[11]), -2000f, 2000f));
+                evdevSession.startScroll(BridgeProtocol.parseScrollStartArgs(parts));
                 return null;
             }
             // Cancel any active evdev session: EC
             if ("EC".equals(cmd)) {
-                cancelActiveEvdevSession(false);
+                evdevSession.cancelActiveSession(false);
                 return null;
             }
         } catch (SecurityException se) {
@@ -841,372 +783,6 @@ public final class MouseBridgeDaemon {
             System.err.println("Error during " + cmd + ": " + t);
         }
         return null;
-    }
-
-    // ---- Evdev-Tracked Live Drag ----
-
-    private void startEvdevDrag(
-            float cursorX,
-            float cursorY,
-            int screenW,
-            int screenH,
-            int rotation,
-            float sensitivity) {
-        synchronized (evdevLock) {
-            if (!evdevReady || evdevTracker == null) {
-                sendClientLine(String.format(Locale.US, "E %.1f %.1f", cursorX, cursorY));
-                return;
-            }
-            if (sessionMode != SESSION_NONE) {
-                finishActiveSessionLocked(true, false);
-            }
-
-            int slot = evdevTracker.findFirstActiveSlot();
-            if (slot < 0) {
-                if (verbose) {
-                    System.out.println("ED skipped: no active evdev finger");
-                }
-                sendClientLine(String.format(Locale.US, "E %.1f %.1f", cursorX, cursorY));
-                return;
-            }
-
-            sessScreenW = Math.max(1, screenW);
-            sessScreenH = Math.max(1, screenH);
-            sessRotation = rotation;
-
-            dragSlot = slot;
-            dragLastRawX = evdevTracker.getSlotX(slot);
-            dragLastRawY = evdevTracker.getSlotY(slot);
-            dragCursorX = clamp(cursorX, 0f, sessScreenW - 1f);
-            dragCursorY = clamp(cursorY, 0f, sessScreenH - 1f);
-            dragSensitivity = sensitivity;
-            dragDirty = false;
-            sessionMoveCount = 0;
-
-            long now = backend.uptimeMillis();
-            boolean ok = backend.injectTouchEvent(now, now, MotionEvent.ACTION_DOWN, dragCursorX, dragCursorY, 1.0f);
-            if (!ok) {
-                System.err.println("ED ACTION_DOWN failed at (" + dragCursorX + "," + dragCursorY + ")");
-                sendClientLine(String.format(Locale.US, "E %.1f %.1f", dragCursorX, dragCursorY));
-                return;
-            }
-
-            sessionMode = SESSION_DRAG;
-            sessionDownTimeMs = now;
-            lastMoveInjectMs = now;
-            if (verbose) {
-                System.out.println(String.format(
-                        Locale.US, "ED start slot=%d pos=(%.1f,%.1f) rot=%d sens=%.2f",
-                        slot, dragCursorX, dragCursorY, rotation, sensitivity));
-            }
-        }
-    }
-
-    // ---- Evdev-Tracked Live 2-Finger Scroll ----
-
-    private void startEvdevScroll(
-            float anchorX,
-            float anchorY,
-            int screenW,
-            int screenH,
-            int rotation,
-            float speed,
-            boolean invert,
-            boolean horizontal,
-            float safeInsetPx,
-            float initDx,
-            float initDy) {
-        synchronized (evdevLock) {
-            if (!evdevReady || evdevTracker == null) {
-                sendClientLine("SE");
-                return;
-            }
-            if (sessionMode != SESSION_NONE) {
-                finishActiveSessionLocked(true, false);
-            }
-
-            int count = evdevTracker.findActiveSlots(tmpActiveSlots, 2);
-            if (count < 2) {
-                if (verbose) {
-                    System.out.println("ES skipped: only " + count + " active evdev finger(s)");
-                }
-                sendClientLine("SE");
-                return;
-            }
-
-            sessScreenW = Math.max(1, screenW);
-            sessScreenH = Math.max(1, screenH);
-            sessRotation = rotation;
-
-            scrollSlot0 = tmpActiveSlots[0];
-            scrollSlot1 = tmpActiveSlots[1];
-            scrollLastMidRawX = 0.5f * (evdevTracker.getSlotX(scrollSlot0) + evdevTracker.getSlotX(scrollSlot1));
-            scrollLastMidRawY = 0.5f * (evdevTracker.getSlotY(scrollSlot0) + evdevTracker.getSlotY(scrollSlot1));
-
-            scrollAnchorX = clamp(anchorX, 0f, sessScreenW - 1f);
-            scrollAnchorY = clamp(anchorY, 0f, sessScreenH - 1f);
-            scrollVirtualX = scrollAnchorX;
-            scrollVirtualY = scrollAnchorY;
-            scrollSpeed = speed;
-            scrollInvert = invert;
-            scrollHorizontal = horizontal;
-
-            float inset = Math.max(24f, safeInsetPx);
-            scrollSafeLeft = Math.min(inset, sessScreenW * 0.25f);
-            scrollSafeRight = Math.max(scrollSafeLeft + 4f, sessScreenW - scrollSafeLeft);
-            scrollSafeTop = Math.min(inset, sessScreenH * 0.25f);
-            scrollSafeBottom = Math.max(scrollSafeTop + 4f, sessScreenH - scrollSafeTop);
-
-            scrollPendingDx = 0f;
-            scrollPendingDy = 0f;
-            scrollTotalTravelPx = 0f;
-            sessionMoveCount = 0;
-            sessionReanchorCount = 0;
-
-            long now = backend.uptimeMillis();
-            boolean ok = backend.injectTouchEvent(now, now, MotionEvent.ACTION_DOWN, scrollAnchorX, scrollAnchorY, 1.0f);
-            if (!ok) {
-                System.err.println("ES ACTION_DOWN failed at (" + scrollAnchorX + "," + scrollAnchorY + ")");
-                sendClientLine("SE");
-                return;
-            }
-
-            sessionMode = SESSION_SCROLL;
-            sessionDownTimeMs = now;
-            lastMoveInjectMs = now;
-
-            // Apply initial axis-lock movement right away so there is zero dead-zone feel
-            if (initDx != 0f || initDy != 0f) {
-                applyScrollStepLocked(initDx, initDy, backend.uptimeMillis());
-            }
-
-            if (verbose) {
-                System.out.println(String.format(
-                        Locale.US, "ES start slots=(%d,%d) anchor=(%.1f,%.1f) axis=%s rot=%d spd=%.2f",
-                        scrollSlot0, scrollSlot1, scrollAnchorX, scrollAnchorY,
-                        horizontal ? "H" : "V", rotation, speed));
-            }
-        }
-    }
-
-    private void onEvdevFrameLocked() {
-        if (sessionMode == SESSION_DRAG) {
-            handleEvdevDragFrameLocked();
-        } else if (sessionMode == SESSION_SCROLL) {
-            handleEvdevScrollFrameLocked();
-        }
-    }
-
-    private void handleEvdevDragFrameLocked() {
-        if (!evdevTracker.isSlotActive(dragSlot)) {
-            if (dragDirty) {
-                long now = backend.uptimeMillis();
-                backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, dragCursorX, dragCursorY, 1.0f);
-                dragDirty = false;
-            }
-            finishActiveSessionLocked(false, true);
-            return;
-        }
-
-        int rx = evdevTracker.getSlotX(dragSlot);
-        int ry = evdevTracker.getSlotY(dragSlot);
-        int dRawX = rx - dragLastRawX;
-        int dRawY = ry - dragLastRawY;
-        dragLastRawX = rx;
-        dragLastRawY = ry;
-
-        if (dRawX == 0 && dRawY == 0) {
-            return;
-        }
-
-        evdevTracker.rawDeltaToScreenDelta(dRawX, dRawY, sessScreenW, sessScreenH, sessRotation, tmpScreenDelta);
-        float maxSpike = Math.max(sessScreenW, sessScreenH) * 0.35f;
-        if (Math.hypot(tmpScreenDelta[0], tmpScreenDelta[1]) > maxSpike) {
-            return;
-        }
-
-        float nextX = clamp(dragCursorX + tmpScreenDelta[0] * dragSensitivity, 0f, sessScreenW - 1f);
-        float nextY = clamp(dragCursorY + tmpScreenDelta[1] * dragSensitivity, 0f, sessScreenH - 1f);
-        if (nextX != dragCursorX || nextY != dragCursorY) {
-            dragCursorX = nextX;
-            dragCursorY = nextY;
-            dragDirty = true;
-        }
-
-        long now = backend.uptimeMillis();
-        if (dragDirty && (now - lastMoveInjectMs) >= MIN_MOVE_INJECT_INTERVAL_MS) {
-            backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, dragCursorX, dragCursorY, 1.0f);
-            sendClientLine(String.format(Locale.US, "P %.1f %.1f", dragCursorX, dragCursorY));
-            lastMoveInjectMs = now;
-            dragDirty = false;
-            sessionMoveCount++;
-        }
-    }
-
-    private void handleEvdevScrollFrameLocked() {
-        if (!evdevTracker.isSlotActive(scrollSlot0) || !evdevTracker.isSlotActive(scrollSlot1)) {
-            if (scrollPendingDx != 0f || scrollPendingDy != 0f) {
-                applyScrollStepLocked(scrollPendingDx, scrollPendingDy, backend.uptimeMillis());
-                scrollPendingDx = 0f;
-                scrollPendingDy = 0f;
-            }
-            boolean cancelInsteadOfUp = (scrollTotalTravelPx < MIN_SCROLL_COMMIT_TRAVEL_PX);
-            finishActiveSessionLocked(cancelInsteadOfUp, true);
-            return;
-        }
-
-        float midRawX = 0.5f * (evdevTracker.getSlotX(scrollSlot0) + evdevTracker.getSlotX(scrollSlot1));
-        float midRawY = 0.5f * (evdevTracker.getSlotY(scrollSlot0) + evdevTracker.getSlotY(scrollSlot1));
-        float dRawX = midRawX - scrollLastMidRawX;
-        float dRawY = midRawY - scrollLastMidRawY;
-        scrollLastMidRawX = midRawX;
-        scrollLastMidRawY = midRawY;
-
-        if (dRawX == 0f && dRawY == 0f) {
-            return;
-        }
-
-        evdevTracker.rawDeltaToScreenDelta(dRawX, dRawY, sessScreenW, sessScreenH, sessRotation, tmpScreenDelta);
-        float maxSpike = Math.max(sessScreenW, sessScreenH) * 0.35f;
-        if (Math.hypot(tmpScreenDelta[0], tmpScreenDelta[1]) > maxSpike) {
-            return;
-        }
-
-        float dx = scrollHorizontal ? (tmpScreenDelta[0] * scrollSpeed) : 0f;
-        float dy = scrollHorizontal ? 0f : (tmpScreenDelta[1] * scrollSpeed);
-        if (scrollInvert) {
-            dx = -dx;
-            dy = -dy;
-        }
-
-        scrollPendingDx += dx;
-        scrollPendingDy += dy;
-
-        long now = backend.uptimeMillis();
-        if ((now - lastMoveInjectMs) >= MIN_MOVE_INJECT_INTERVAL_MS
-                && (Math.abs(scrollPendingDx) >= 0.5f || Math.abs(scrollPendingDy) >= 0.5f)) {
-            applyScrollStepLocked(scrollPendingDx, scrollPendingDy, now);
-            scrollPendingDx = 0f;
-            scrollPendingDy = 0f;
-            lastMoveInjectMs = now;
-        }
-    }
-
-    private void applyScrollStepLocked(float deltaX, float deltaY, long now) {
-        float nextX = scrollVirtualX + deltaX;
-        float nextY = scrollVirtualY + deltaY;
-        scrollTotalTravelPx += (float) Math.hypot(deltaX, deltaY);
-
-        boolean hitEdge = (nextX < scrollSafeLeft || nextX > scrollSafeRight
-                || nextY < scrollSafeTop || nextY > scrollSafeBottom);
-        if (hitEdge) {
-            float edgeX = clamp(nextX, scrollSafeLeft, scrollSafeRight);
-            float edgeY = clamp(nextY, scrollSafeTop, scrollSafeBottom);
-            float remX = nextX - edgeX;
-            float remY = nextY - edgeY;
-
-            backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, edgeX, edgeY, 1.0f);
-            backend.injectTouchEvent(sessionDownTimeMs, now + 1L, MotionEvent.ACTION_UP, edgeX, edgeY, 0.0f);
-
-            // Re-anchor cleanly inside the open hole for seamless infinite scrolling
-            long newDown = backend.uptimeMillis();
-            if (newDown <= now + 1L) {
-                newDown = now + 2L;
-            }
-            sessionDownTimeMs = newDown;
-            scrollVirtualX = scrollAnchorX;
-            scrollVirtualY = scrollAnchorY;
-            backend.injectTouchEvent(sessionDownTimeMs, newDown, MotionEvent.ACTION_DOWN, scrollAnchorX, scrollAnchorY, 1.0f);
-            sessionReanchorCount++;
-
-            if (remX != 0f || remY != 0f) {
-                scrollVirtualX = clamp(scrollAnchorX + remX, scrollSafeLeft, scrollSafeRight);
-                scrollVirtualY = clamp(scrollAnchorY + remY, scrollSafeTop, scrollSafeBottom);
-                backend.injectTouchEvent(sessionDownTimeMs, newDown + 1L, MotionEvent.ACTION_MOVE,
-                        scrollVirtualX, scrollVirtualY, 1.0f);
-            }
-            sessionMoveCount++;
-            return;
-        }
-
-        scrollVirtualX = nextX;
-        scrollVirtualY = nextY;
-        backend.injectTouchEvent(sessionDownTimeMs, now, MotionEvent.ACTION_MOVE, scrollVirtualX, scrollVirtualY, 1.0f);
-        sessionMoveCount++;
-    }
-
-    private void cancelActiveEvdevSession(boolean notifyClient) {
-        synchronized (evdevLock) {
-            if (sessionMode != SESSION_NONE) {
-                finishActiveSessionLocked(true, notifyClient);
-            }
-        }
-    }
-
-    private void finishActiveSessionLocked(boolean cancelAction, boolean notifyClient) {
-        int prevMode = sessionMode;
-        sessionMode = SESSION_NONE;
-
-        long now = backend.uptimeMillis();
-        int action = cancelAction ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP;
-
-        if (prevMode == SESSION_DRAG) {
-            backend.injectTouchEvent(sessionDownTimeMs, now, action, dragCursorX, dragCursorY, 0.0f);
-            if (verbose) {
-                System.out.println(String.format(
-                        Locale.US, "ED end action=%s moves=%d final=(%.1f,%.1f)",
-                        cancelAction ? "CANCEL" : "UP", sessionMoveCount, dragCursorX, dragCursorY));
-            }
-            if (notifyClient) {
-                sendClientLine(String.format(Locale.US, "E %.1f %.1f", dragCursorX, dragCursorY));
-            }
-        } else if (prevMode == SESSION_SCROLL) {
-            backend.injectTouchEvent(sessionDownTimeMs, now, action, scrollVirtualX, scrollVirtualY, 0.0f);
-            if (verbose) {
-                System.out.println(String.format(
-                        Locale.US, "ES end action=%s moves=%d reanchors=%d travel=%.1f",
-                        cancelAction ? "CANCEL" : "UP", sessionMoveCount, sessionReanchorCount, scrollTotalTravelPx));
-            }
-            if (notifyClient) {
-                sendClientLine("SE");
-            }
-        }
-    }
-
-    private static float parseFiniteFloat(String s) {
-        float v = Float.parseFloat(s);
-        if (!Float.isFinite(v)) {
-            throw new IllegalArgumentException("Non-finite float value");
-        }
-        return v;
-    }
-
-    private static float parseCoord(String s) {
-        float v = parseFiniteFloat(s);
-        if (v < MIN_COORD_BOUND || v > MAX_COORD_BOUND) {
-            throw new IllegalArgumentException("Coordinate out of bounds");
-        }
-        return v;
-    }
-
-    private static int parseDisplayDim(String s) {
-        int v = Integer.parseInt(s);
-        if (v < 1 || v > MAX_DISPLAY_DIM) {
-            throw new IllegalArgumentException("Display dimension out of bounds");
-        }
-        return v;
-    }
-
-    private static int parseRotation(String s) {
-        int v = Integer.parseInt(s);
-        if (v < 0 || v > 3) {
-            throw new IllegalArgumentException("Display rotation out of bounds");
-        }
-        return v;
-    }
-
-    private static float clamp(float val, float min, float max) {
-        return Math.max(min, Math.min(max, val));
     }
 
     public static String getAdbStartCommand() {

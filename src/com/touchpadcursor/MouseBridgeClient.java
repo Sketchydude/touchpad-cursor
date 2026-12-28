@@ -69,6 +69,8 @@ public final class MouseBridgeClient {
     /** Package-private lifecycle hook for deterministic reconnect-race tests. */
     interface GenerationCleanupHookForTest {
         void beforeCleanup(long generation, boolean isReader);
+        default void onConnected(long generation) {
+        }
     }
 
     private static final int CONNECT_TIMEOUT_MS = 350;
@@ -308,15 +310,25 @@ public final class MouseBridgeClient {
 
     private void updateStatus(final long generation, final Status next, final String detail) {
         final String safeDetail = detail != null ? detail : "";
+        boolean changed;
         synchronized (stateLock) {
             if (connectionSeq.get() != generation) {
                 return;
             }
-            if (this.status == next && safeDetail.equals(this.statusDetail)) {
-                return;
+            changed = (this.status != next || !safeDetail.equals(this.statusDetail));
+            if (changed) {
+                this.status = next;
+                this.statusDetail = safeDetail;
             }
-            this.status = next;
-            this.statusDetail = safeDetail;
+        }
+        if (next == Status.CONNECTED) {
+            GenerationCleanupHookForTest hook = cleanupHookForTest;
+            if (hook != null) {
+                hook.onConnected(generation);
+            }
+        }
+        if (!changed) {
+            return;
         }
         Diag.log("BridgeClient", "status=" + next.name()
                 + (safeDetail.isEmpty() ? "" : " (" + safeDetail + ")"));

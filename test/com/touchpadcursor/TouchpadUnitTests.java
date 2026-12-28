@@ -238,6 +238,9 @@ public final class TouchpadUnitTests {
         testDiagRingBufferCapAndVerboseGating();
         testTouchpadSessionStateLifecycleKeyboardNotificationAndTile();
         testSettingsUiModelConversionsAndEngineCardStates();
+        testBridgeProtocolParsingAndValidation();
+        testEvdevSessionControllerDragAndScrollReanchor();
+        testBridgeAuthReceiverTokenDecisionLogic();
 
         System.out.println("ALL " + passed + " TESTS PASSED.");
     }
@@ -1296,6 +1299,213 @@ public final class TouchpadUnitTests {
                 && cFallback.showBridgeActions, "DISCONNECTED -> FALLBACK_SPLIT_HOLE");
 
         pass("testSettingsUiModelConversionsAndEngineCardStates");
+    }
+
+    private static void testBridgeProtocolParsingAndValidation() {
+        assertNear(420.5f, BridgeProtocol.parseCoord("420.5"), 0.001f, "valid coord");
+        assertEq(1080, BridgeProtocol.parseDisplayDim("1080"), "valid display dim");
+        assertEq(2, BridgeProtocol.parseRotation("2"), "valid rotation");
+        assertEq(120L, BridgeProtocol.parseSwipeDurationMs("10"), "swipe duration clamped low");
+        assertEq(800L, BridgeProtocol.parseSwipeDurationMs("5000"), "swipe duration clamped high");
+
+        BridgeProtocol.DragStartArgs drag = BridgeProtocol.parseDragStartArgs(
+                new String[]{"ED", "500.0", "900.0", "1080", "2400", "1", "20.0"});
+        assertNear(10.0f, drag.sensitivity, 0.001f, "drag sensitivity clamped to max 10.0");
+        assertEq(1, drag.rotation, "drag rotation parsed");
+
+        BridgeProtocol.ScrollStartArgs scroll = BridgeProtocol.parseScrollStartArgs(
+                new String[]{"ES", "500", "1000", "1080", "2400", "0", "1.5", "1", "1", "48", "-20", "0"});
+        assertTrue(scroll.invert && scroll.horizontal, "scroll flags parsed");
+        assertNear(-20f, scroll.initDx, 0.001f, "scroll initDx parsed");
+
+        String[][] badInputs = new String[][]{
+                {"coord", "NaN"},
+                {"coord", "Infinity"},
+                {"coord", "99999"},
+                {"dim", "0"},
+                {"dim", "20000"},
+                {"rot", "-1"},
+                {"rot", "4"}
+        };
+        for (int i = 0; i < badInputs.length; i++) {
+            boolean threw = false;
+            try {
+                if ("coord".equals(badInputs[i][0])) {
+                    BridgeProtocol.parseCoord(badInputs[i][1]);
+                } else if ("dim".equals(badInputs[i][0])) {
+                    BridgeProtocol.parseDisplayDim(badInputs[i][1]);
+                } else {
+                    BridgeProtocol.parseRotation(badInputs[i][1]);
+                }
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            assertTrue(threw, "rejected invalid " + badInputs[i][0] + "=" + badInputs[i][1]);
+        }
+        pass("testBridgeProtocolParsingAndValidation");
+    }
+
+    private static void testEvdevSessionControllerDragAndScrollReanchor() {
+        final List<Integer> actions = new ArrayList<>();
+        final List<float[]> points = new ArrayList<>();
+        final List<String> sentLines = new ArrayList<>();
+        final long[] clock = new long[]{1000L};
+
+        MouseBridgeDaemon.DaemonBackend backend = new MouseBridgeDaemon.DaemonBackend() {
+            @Override
+            public long uptimeMillis() {
+                clock[0] += 10L;
+                return clock[0];
+            }
+
+            @Override
+            public boolean injectHoverProbe() {
+                return true;
+            }
+
+            @Override
+            public void injectTouchClick(float x, float y, long holdMs) {
+            }
+
+            @Override
+            public void injectSmoothSwipe(float sx, float sy, float ex, float ey, long durationMs) {
+            }
+
+            @Override
+            public boolean injectTouchEvent(
+                    long downTime, long eventTime, int action, float x, float y, float pressure) {
+                actions.add(action);
+                points.add(new float[]{x, y});
+                return true;
+            }
+
+            @Override
+            public void deliverAuthToken(String reason, String token) {
+            }
+        };
+
+        EvdevTouchTracker.DeviceSpec spec = new EvdevTouchTracker.DeviceSpec(
+                "/dev/input/event4", "fts_ts", 0, 10800, 0, 24000, true, 3900);
+        EvdevTouchTracker tracker = new EvdevTouchTracker(spec);
+        EvdevSessionController ctrl = new EvdevSessionController(
+                backend,
+                new EvdevSessionController.LineSender() {
+                    @Override
+                    public void sendLine(String line) {
+                        sentLines.add(line);
+                    }
+                },
+                false);
+        ctrl.attachEvdevDevice(spec, tracker);
+
+        // 1. Live drag: finger down on slot 0, startDrag, move finger, lift finger
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_SLOT, 0);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_TRACKING_ID, 42);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_X, 5000);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_Y, 10000);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_SYN, EvdevTouchTracker.SYN_REPORT, 0);
+
+        ctrl.startDrag(new BridgeProtocol.DragStartArgs(400f, 800f, 1080, 2400, 0, 1.0f));
+        assertTrue(ctrl.isSessionActiveForTest(), "drag session active");
+        assertEq(android.view.MotionEvent.ACTION_DOWN, actions.get(0), "drag injects ACTION_DOWN");
+
+        // Move slot 0 by +500 raw X (+50 px) and +1000 raw Y (+100 px) via processRawRecord
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_X, 5500);
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_Y, 11000);
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_SYN, EvdevTouchTracker.SYN_REPORT, 0);
+        assertTrue(!sentLines.isEmpty() && sentLines.get(0).startsWith("P "), "drag emits P update");
+
+        // Lift finger -> ACTION_UP + E x y
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_TRACKING_ID, -1);
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_SYN, EvdevTouchTracker.SYN_REPORT, 0);
+        assertTrue(!ctrl.isSessionActiveForTest(), "drag ended cleanly");
+        assertTrue(sentLines.get(sentLines.size() - 1).startsWith("E "), "drag emits E on lift");
+        assertEq(android.view.MotionEvent.ACTION_UP, actions.get(actions.size() - 1), "drag ends with ACTION_UP");
+
+        // 2. Live 2-finger scroll with edge re-anchoring
+        actions.clear();
+        sentLines.clear();
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_SLOT, 0);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_TRACKING_ID, 100);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_X, 4000);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_Y, 12000);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_SLOT, 1);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_TRACKING_ID, 101);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_X, 6000);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_POSITION_Y, 12000);
+        feedRaw(tracker, 24, EvdevTouchTracker.EV_SYN, EvdevTouchTracker.SYN_REPORT, 0);
+
+        // Anchor near top safe edge (y=120, safeTop=48) and push up by -120px to force re-anchor!
+        ctrl.startScroll(new BridgeProtocol.ScrollStartArgs(
+                540f, 120f, 1080, 2400, 0, 1.0f, false, false, 48f, 0f, -120f));
+        assertTrue(ctrl.isSessionActiveForTest(), "scroll session active");
+        assertEq(1, ctrl.getReanchorCountForTest(), "crossing safeTop triggers seamless edge re-anchor");
+
+        // Release slot 1 -> emits SE
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_SLOT, 1);
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_ABS, EvdevTouchTracker.ABS_MT_TRACKING_ID, -1);
+        feedControllerRaw(ctrl, 24, EvdevTouchTracker.EV_SYN, EvdevTouchTracker.SYN_REPORT, 0);
+        assertTrue(!ctrl.isSessionActiveForTest(), "scroll ended cleanly");
+        assertTrue("SE".equals(sentLines.get(sentLines.size() - 1)), "scroll emits SE on lift");
+        pass("testEvdevSessionControllerDragAndScrollReanchor");
+    }
+
+    private static void testBridgeAuthReceiverTokenDecisionLogic() {
+        String tokA = BridgeAuthUtil.generateToken();
+        String tokB = BridgeAuthUtil.generateToken();
+
+        // Invalid token rejected
+        BridgeAuthUtil.TokenActionDecision invalid = BridgeAuthUtil.decideTokenAction(
+                "short", tokA, MouseBridgeClient.Status.DISCONNECTED, 1000L, 0L);
+        assertTrue(!invalid.acceptToken && !invalid.saveToPrefs && !invalid.requestReconnect,
+                "invalid token rejected");
+
+        // Unchanged token while CONNECTED -> accepted, no prefs write, no reconnect churn
+        BridgeAuthUtil.TokenActionDecision alreadyConn = BridgeAuthUtil.decideTokenAction(
+                tokA, tokA, MouseBridgeClient.Status.CONNECTED, 2000L, 0L);
+        assertTrue(alreadyConn.acceptToken && !alreadyConn.saveToPrefs && !alreadyConn.requestReconnect,
+                "unchanged token while CONNECTED skips save and reconnect");
+
+        // Unchanged token while CONNECTED_NO_EVDEV -> also skips churn
+        BridgeAuthUtil.TokenActionDecision connNoEvdev = BridgeAuthUtil.decideTokenAction(
+                tokA, tokA, MouseBridgeClient.Status.CONNECTED_NO_EVDEV, 2000L, 0L);
+        assertTrue(connNoEvdev.acceptToken && !connNoEvdev.saveToPrefs && !connNoEvdev.requestReconnect,
+                "unchanged token while CONNECTED_NO_EVDEV skips save and reconnect");
+
+        // Rotated token while CONNECTED -> ALWAYS saves and reconnects immediately
+        BridgeAuthUtil.TokenActionDecision rotated = BridgeAuthUtil.decideTokenAction(
+                tokB, tokA, MouseBridgeClient.Status.CONNECTED, 2100L, 2000L);
+        assertTrue(rotated.acceptToken && rotated.saveToPrefs && rotated.requestReconnect,
+                "rotated token always saves and reconnects even within debounce window");
+
+        // Unchanged token while DISCONNECTED within 500 ms -> debounced
+        BridgeAuthUtil.TokenActionDecision debounced = BridgeAuthUtil.decideTokenAction(
+                tokA, tokA, MouseBridgeClient.Status.DISCONNECTED, 2300L, 2000L);
+        assertTrue(debounced.acceptToken && !debounced.saveToPrefs && !debounced.requestReconnect,
+                "unchanged token within 500 ms debounce skipped");
+
+        // Unchanged token while DISCONNECTED after 500 ms -> reconnects without redundant save
+        BridgeAuthUtil.TokenActionDecision afterDebounce = BridgeAuthUtil.decideTokenAction(
+                tokA, tokA, MouseBridgeClient.Status.AUTH_FAILED, 2600L, 2000L);
+        assertTrue(afterDebounce.acceptToken && !afterDebounce.saveToPrefs && afterDebounce.requestReconnect,
+                "unchanged token after debounce triggers reconnect without redundant commit");
+
+        pass("testBridgeAuthReceiverTokenDecisionLogic");
+    }
+
+    private static void feedControllerRaw(
+            EvdevSessionController ctrl, int recSize, int type, int code, int value) {
+        byte[] buf = new byte[recSize];
+        int typeOff = (recSize == 24) ? 16 : 8;
+        buf[typeOff] = (byte) (type & 0xFF);
+        buf[typeOff + 1] = (byte) ((type >>> 8) & 0xFF);
+        buf[typeOff + 2] = (byte) (code & 0xFF);
+        buf[typeOff + 3] = (byte) ((code >>> 8) & 0xFF);
+        buf[typeOff + 4] = (byte) (value & 0xFF);
+        buf[typeOff + 5] = (byte) ((value >>> 8) & 0xFF);
+        buf[typeOff + 6] = (byte) ((value >>> 16) & 0xFF);
+        buf[typeOff + 7] = (byte) ((value >>> 24) & 0xFF);
+        ctrl.processRawRecord(buf, 0, recSize);
     }
 
     private static boolean feedRaw(EvdevTouchTracker tracker, int recSize, int type, int code, int value) {

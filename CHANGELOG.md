@@ -2,6 +2,18 @@
 
 All notable changes to **Touchpad Cursor** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Android 14 Emulator Smoke Test workflow (`.github/workflows/android-smoke.yml`)**: automated `workflow_dispatch` + weekly emulator smoke pipeline that builds the APK, installs via `adb install -r -g`, enables `TouchpadAccessibilityService`, launches `SettingsActivity`, verifies `Accessibility service: active` via `uiautomator dump`, starts `MouseBridgeDaemon V5`, verifies mutual-HMAC token delivery (`result=-1`) and V5 UI status, and asserts zero crashes in `logcat` — keeping zero app dependencies.
+- **Documentation link checker & dev-keystore verification in CI**: `.github/workflows/ci.yml` now tests `./build.sh --allow-dev-keystore` alongside the unset/default-password rejection guards and verifies all relative Markdown links and image paths across docs and READMEs.
+- **Expanded pure-Java test suite to 54 tests** (35 unit + 12 daemon loopback + 7 client loopback): added direct tests for `BridgeProtocol`, `EvdevSessionController` (live drag + scroll edge re-anchoring), `BridgeAuthUtil.decideTokenAction`, deterministic client-setup `SocketException` recovery in `MouseBridgeDaemonTests`, concurrent valid+invalid auth race, and explicit generation-2 `CONNECTED` synchronization in `MouseBridgeClientTests`.
+
+### Changed
+- **Structural modularization**: extracted `BridgeProtocol` and `EvdevSessionController` from `MouseBridgeDaemon` (`1,220 → 796` lines), `MultiFingerGestureTracker` from `GestureEngine` (`1,046 → 820` lines), `SettingsCardBinder` from `SettingsActivity` (`710 → 411` lines), and `<include>` layout partials (`layout_settings_status_cards.xml`, `layout_settings_gestures_card.xml`) from `activity_settings.xml` (`1,161 → 663` lines).
+- **Hardened `Diag` ring buffer**: sanitizes newlines and ASCII control characters in tags/messages/exception details and tracks evicted event counts (`getDroppedCount()`, inspired by PR #10).
+- **Accept-loop & auth-refresh polish**: `MouseBridgeDaemon.runAcceptLoop()` now survives transient `accept()` errors with short backoff (`50 ms`), checks active client presence inside `tokenDeliverLock`, and `build.sh` prints only the clean 64-hex signing certificate SHA-256 fingerprint.
+
 ## [3.7.1] - Build 13
 
 ### Fixed

@@ -186,9 +186,9 @@ Signed APKs are written to `dist/` (`dist/touchpad-cursor-vX.Y.Z-bN.apk` + `dist
 > ```
 > Keep a safe backup of your release keystore — it is required for all future updates.
 
-### Running the Automated Tests (32 unit + 10 daemon + 7 client loopback tests, pure Java)
+### Running the Automated Tests (35 unit + 12 daemon + 7 client loopback tests, pure Java)
 
-See [`docs/testing.md`](docs/testing.md), [`docs/manual-test-checklist.md`](docs/manual-test-checklist.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full testing and contribution guidelines.
+See [`docs/testing.md`](docs/testing.md), [`docs/manual-test-checklist.md`](docs/manual-test-checklist.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full testing strategy (including the Android 14 emulator smoke workflow) and contribution guidelines.
 
 ```bash
 ANDROID_JAR="${ANDROID_HOME:-$HOME/Android/Sdk}/platforms/android-34/android.jar"
@@ -199,10 +199,13 @@ javac --release 11 -Xlint:all -Werror -cp "$ANDROID_JAR" -d build/test-classes \
   src/com/touchpadcursor/InjectionMode.java \
   src/com/touchpadcursor/Diag.java \
   src/com/touchpadcursor/TouchpadSessionState.java \
+  src/com/touchpadcursor/MultiFingerGestureTracker.java \
   src/com/touchpadcursor/GestureEngine.java \
   src/com/touchpadcursor/EvdevTouchTracker.java \
   src/com/touchpadcursor/LandscapeAutoController.java \
   src/com/touchpadcursor/BridgeAuthUtil.java \
+  src/com/touchpadcursor/BridgeProtocol.java \
+  src/com/touchpadcursor/EvdevSessionController.java \
   src/com/touchpadcursor/AndroidInputBackend.java \
   src/com/touchpadcursor/MouseBridgeDaemon.java \
   src/com/touchpadcursor/MouseBridgeClient.java \

@@ -1,0 +1,112 @@
+name: Android Emulator Smoke Test
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  android-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (targeting Java 11)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK platform 34 and build-tools
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"
+          SDKMANAGER="${SDK}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -f "${SDK}/platforms/android-34/android.jar" ]]; then
+            yes | "${SDKMANAGER}" "platforms;android-34" >/dev/null
+          fi
+          if [[ -z "$(ls -d "${SDK}/build-tools/"* 2>/dev/null || true)" ]]; then
+            yes | "${SDKMANAGER}" "build-tools;34.0.0" >/dev/null
+          fi
+
+      - name: Build signed APK for emulator smoke test
+        run: |
+          chmod +x build.sh start-bridge.sh
+          KEYSTORE_FILE="/tmp/smoke-ephemeral.jks" KEY_ALIAS="smoke" KEY_PASS="smoke-ephemeral-pass" ./build.sh
+          rm -f /tmp/smoke-ephemeral.jks
+
+      - name: Run Android 14 emulator smoke test (install, AccessibilityService, SettingsActivity, V5 daemon)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+
+            echo "=== 1. Install APK ==="
+            adb install -r -g dist/touchpad-cursor-latest.apk
+            adb logcat -c
+
+            echo "=== 2. Enable TouchpadAccessibilityService ==="
+            SVC="com.touchpadcursor/com.touchpadcursor.TouchpadAccessibilityService"
+            adb shell settings put secure enabled_accessibility_services "${SVC}"
+            adb shell settings put secure accessibility_enabled 1
+            sleep 3
+
+            echo "=== 3. Launch SettingsActivity and verify Accessibility active in UI ==="
+            adb shell am start -W -n com.touchpadcursor/.SettingsActivity
+            sleep 3
+            adb shell uiautomator dump /sdcard/window_dump.xml
+            UI_XML="$(adb shell cat /sdcard/window_dump.xml)"
+            if ! grep -q "Accessibility service: active" <<<"${UI_XML}"; then
+              echo "ERROR: SettingsActivity did not report active AccessibilityService!" >&2
+              echo "${UI_XML}" >&2
+              exit 1
+            fi
+            echo "OK: SettingsActivity rendered with active AccessibilityService."
+
+            echo "=== 4. Start MouseBridgeDaemon V5 and verify mutual HMAC auth handshake ==="
+            ./start-bridge.sh
+            sleep 2
+            BRIDGE_LOG="$(adb shell cat /data/local/tmp/touchpad-bridge.log)"
+            if ! grep -q "MouseBridgeDaemon V5 listening on 127.0.0.1:41973" <<<"${BRIDGE_LOG}"; then
+              echo "ERROR: MouseBridgeDaemon V5 did not bind 127.0.0.1:41973!" >&2
+              echo "${BRIDGE_LOG}" >&2
+              exit 1
+            fi
+            if ! grep -q "Broadcast completed: result=-1" <<<"${BRIDGE_LOG}"; then
+              echo "ERROR: BridgeAuthReceiver did not acknowledge token broadcast (result=-1)!" >&2
+              echo "${BRIDGE_LOG}" >&2
+              exit 1
+            fi
+
+            # Re-open SettingsActivity to confirm V5 connection status in UI
+            adb shell am start -W -n com.touchpadcursor/.SettingsActivity
+            sleep 2
+            adb shell uiautomator dump /sdcard/window_dump_v5.xml
+            UI_V5="$(adb shell cat /sdcard/window_dump_v5.xml)"
+            if ! grep -qE "Evdev Real-Time V5|V5 engine connected" <<<"${UI_V5}"; then
+              echo "ERROR: SettingsActivity did not show connected V5 engine after handshake!" >&2
+              echo "${UI_V5}" >&2
+              exit 1
+            fi
+            echo "OK: SettingsActivity confirmed V5 mutual-HMAC authenticated connection."
+
+            echo "=== 5. Verify zero crashes in logcat ==="
+            CRASHES="$(adb logcat -d -s AndroidRuntime:E | grep -E "FATAL EXCEPTION|com\.touchpadcursor" || true)"
+            if [[ -n "${CRASHES}" ]]; then
+              echo "ERROR: Crash detected during Android smoke test:" >&2
+              echo "${CRASHES}" >&2
+              exit 1
+            fi
+            echo "ALL ANDROID EMULATOR SMOKE CHECKS PASSED."

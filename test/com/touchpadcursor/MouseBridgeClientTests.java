@@ -335,6 +335,7 @@ public final class MouseBridgeClientTests {
 
         final CountDownLatch gen1WorkerEnteringFinally = new CountDownLatch(1);
         final CountDownLatch gen1ReaderEnteringFinally = new CountDownLatch(1);
+        final CountDownLatch gen2Connected = new CountDownLatch(1);
         final CountDownLatch releaseGen1Cleanup = new CountDownLatch(1);
         final CountDownLatch gen1CleanupDone = new CountDownLatch(2);
 
@@ -369,6 +370,13 @@ public final class MouseBridgeClientTests {
                     }
                 }
             }
+
+            @Override
+            public void onConnected(long generation) {
+                if (generation == 2L) {
+                    gen2Connected.countDown();
+                }
+            }
         });
 
         try {
@@ -388,11 +396,9 @@ public final class MouseBridgeClientTests {
             assertTrue(gen1ReaderEnteringFinally.await(2, TimeUnit.SECONDS),
                     "gen 1 reader reached finally");
 
-            // Ensure Generation 2 is CONNECTED before Gen 1 executes cleanup
-            long deadline = System.currentTimeMillis() + 1500L;
-            while (!daemon.hasActiveClientForTest() && System.currentTimeMillis() < deadline) {
-                Thread.sleep(10L);
-            }
+            // Wait for explicit signal that Generation 2 (NOT Generation 1) reached CONNECTED
+            assertTrue(gen2Connected.await(2, TimeUnit.SECONDS),
+                    "gen 2 explicitly reached CONNECTED prior to releasing gen 1 stale cleanup");
             assertTrue(client.getStatus() == MouseBridgeClient.Status.CONNECTED,
                     "gen 2 is CONNECTED prior to gen 1 stale cleanup");
 

@@ -163,6 +163,49 @@ public final class BridgeAuthUtil {
         }
     }
 
+    /** Debounce window for unchanged-token reconnect broadcasts while disconnected. */
+    public static final long RECEIVER_RECONNECT_DEBOUNCE_MS = 500L;
+
+    /** Pure-Java decision record for {@link BridgeAuthReceiver} token persistence and reconnect debounce. */
+    public static final class TokenActionDecision {
+        public final boolean acceptToken;
+        public final boolean saveToPrefs;
+        public final boolean requestReconnect;
+
+        public TokenActionDecision(boolean acceptToken, boolean saveToPrefs, boolean requestReconnect) {
+            this.acceptToken = acceptToken;
+            this.saveToPrefs = saveToPrefs;
+            this.requestReconnect = requestReconnect;
+        }
+    }
+
+    /**
+     * Pure-Java decision logic for {@link BridgeAuthReceiver#onReceive}:
+     * - Rejects malformed tokens.
+     * - Skips SharedPreferences writes and reconnects when an unchanged token arrives while
+     *   already connected (eliminates reconnect churn).
+     * - Always saves & reconnects immediately on a rotated token.
+     * - Debounces repeated unchanged-token reconnects while disconnected ({@link #RECEIVER_RECONNECT_DEBOUNCE_MS}).
+     */
+    public static TokenActionDecision decideTokenAction(
+            String incomingToken,
+            String existingToken,
+            MouseBridgeClient.Status currentStatus,
+            long nowMs,
+            long previousReconnectMs) {
+        if (!isValidTokenFormat(incomingToken)) {
+            return new TokenActionDecision(false, false, false);
+        }
+        boolean unchanged = incomingToken.equals(existingToken);
+        if (unchanged && (currentStatus == MouseBridgeClient.Status.CONNECTED
+                || currentStatus == MouseBridgeClient.Status.CONNECTED_NO_EVDEV)) {
+            return new TokenActionDecision(true, false, false);
+        }
+        boolean debounced = unchanged && previousReconnectMs > 0L
+                && (nowMs - previousReconnectMs) < RECEIVER_RECONNECT_DEBOUNCE_MS;
+        return new TokenActionDecision(true, !unchanged, !debounced);
+    }
+
     /**
      * Reads a single UTF-8 line terminated by '\n' (stripping optional trailing '\r') while
      * strictly capping memory usage at {@code maxBytes}. Returns null on clean EOF before any

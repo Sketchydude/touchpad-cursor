@@ -239,11 +239,11 @@ echo "[7/7] Signing APK (apksigner sign)..."
     --out "${SIGNED_APK}" \
     "${BUILD_DIR}/aligned.apk"
 
-CERT_SHA256="$("${APKSIGNER}" verify --print-certs "${SIGNED_APK}" | awk '/SHA-256/{line=$0} END{print line}')"
+CERT_SHA256="$("${APKSIGNER}" verify --print-certs "${SIGNED_APK}" | awk -F'certificate SHA-256 digest: ' '/certificate SHA-256 digest:/{hex=$2} END{print hex}')"
 ln -sfn "${APK_FILENAME}" "${LATEST_LINK}"
 
 echo "OK! Signed APK written to: ${SIGNED_APK}"
 echo "    Latest symlink:        ${LATEST_LINK} -> ${APK_FILENAME}"
 if [[ -n "${CERT_SHA256}" ]]; then
-    echo "    Signing cert:          ${CERT_SHA256}"
+    echo "    Signing cert SHA-256:  ${CERT_SHA256}"
 fi

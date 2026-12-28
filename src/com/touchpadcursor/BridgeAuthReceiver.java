@@ -14,7 +14,6 @@ import android.os.SystemClock;
  */
 public final class BridgeAuthReceiver extends BroadcastReceiver {
 
-    private static final long RECONNECT_DEBOUNCE_MS = 500L;
     private static long lastReconnectRequestMs = 0L;
 
     @Override
@@ -26,31 +25,29 @@ public final class BridgeAuthReceiver extends BroadcastReceiver {
             return;
         }
         String token = intent.getStringExtra(BridgeAuthUtil.EXTRA_TOKEN);
-        if (!BridgeAuthUtil.isValidTokenFormat(token)) {
-            return;
-        }
         TouchpadPrefs prefs = new TouchpadPrefs(context);
         String existing = prefs.getBridgeAuthToken();
-        boolean unchanged = token.equals(existing);
-        if (!unchanged) {
+        MouseBridgeClient.Status currentStatus = TouchpadAccessibilityService.getBridgeStatus();
+        long now = SystemClock.elapsedRealtime();
+
+        BridgeAuthUtil.TokenActionDecision decision;
+        synchronized (BridgeAuthReceiver.class) {
+            decision = BridgeAuthUtil.decideTokenAction(
+                    token, existing, currentStatus, now, lastReconnectRequestMs);
+            if (!decision.acceptToken) {
+                return;
+            }
+            if (decision.requestReconnect) {
+                lastReconnectRequestMs = now;
+            }
+        }
+
+        if (decision.saveToPrefs) {
             prefs.setBridgeAuthToken(token);
         }
         setResultCode(Activity.RESULT_OK);
-
-        MouseBridgeClient.Status currentStatus = TouchpadAccessibilityService.getBridgeStatus();
-        if (unchanged && (currentStatus == MouseBridgeClient.Status.CONNECTED
-                || currentStatus == MouseBridgeClient.Status.CONNECTED_NO_EVDEV)) {
-            return;
+        if (decision.requestReconnect) {
+            TouchpadAccessibilityService.requestBridgeReconnect();
         }
-
-        long now = SystemClock.elapsedRealtime();
-        synchronized (BridgeAuthReceiver.class) {
-            if (unchanged && lastReconnectRequestMs > 0L
-                    && (now - lastReconnectRequestMs) < RECONNECT_DEBOUNCE_MS) {
-                return;
-            }
-            lastReconnectRequestMs = now;
-        }
-        TouchpadAccessibilityService.requestBridgeReconnect();
     }
 }
