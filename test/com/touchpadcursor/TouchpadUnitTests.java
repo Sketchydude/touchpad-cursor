@@ -1096,13 +1096,28 @@ public final class TouchpadUnitTests {
         assertTrue(Diag.dump().contains("V/BridgeClient: malformed event"), "verbose entry present");
         Diag.setVerbose(false);
 
-        // Ring buffer caps strictly at Diag.MAX_ENTRIES (200) keeping newest entries
+        // Control chars & newlines are sanitized so every event stays single-line
         Diag.clear();
+        Diag.error("Bad\nTag\r\t", "line1\nline2\u0007\t" + "x".repeat(220),
+                new IllegalArgumentException("err\nline2"));
+        String sanitized = Diag.dump();
+        assertEq(1, sanitized.split("\n").length, "sanitized event remains single-line");
+        assertTrue(sanitized.contains("E/Bad Tag: line1 line2"), "tag and message newlines flattened");
+        assertTrue(sanitized.contains("..."), "long message truncated");
+        assertTrue(sanitized.contains("[IllegalArgumentException: err line2]"),
+                "exception message newlines flattened");
+
+        // Ring buffer caps strictly at Diag.MAX_ENTRIES (200) keeping newest entries & tracking evictions
+        Diag.clear();
+        assertEq(0, Diag.getDroppedCount(), "dropped count resets on clear");
         for (int i = 0; i < Diag.MAX_ENTRIES + 35; i++) {
             Diag.log("Ring", "entry-" + i);
         }
         assertEq(Diag.MAX_ENTRIES, Diag.size(), "ring buffer capped at 200");
+        assertEq(35, Diag.getDroppedCount(), "evicted event count tracked accurately");
         String full = Diag.dump();
+        assertTrue(full.startsWith("... (35 older event(s) evicted)\n"),
+                "full dump includes eviction header");
         assertTrue(!full.contains("entry-0\n"), "oldest entries evicted");
         assertTrue(full.contains("entry-35"), "first retained entry present");
         assertTrue(full.contains("entry-" + (Diag.MAX_ENTRIES + 34)), "newest entry present");

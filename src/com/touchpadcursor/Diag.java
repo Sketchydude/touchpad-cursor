@@ -8,12 +8,15 @@ import java.util.Locale;
  * Privacy-preserving, in-memory diagnostic ring buffer (pure Java, zero network telemetry).
  *
  * Keeps the last {@link #MAX_ENTRIES} diagnostic events locally in RAM so field failures can be
- * copied from Settings without ADB. Never logs authentication tokens, pointer coordinates, or
- * window content; verbose events are strictly opt-in via {@link #setVerbose(boolean)}.
+ * copied from Settings without ADB. Sanitizes control/newline characters so each event stays on
+ * a single line, tracks evicted entries, and never logs authentication tokens, pointer coordinates,
+ * or window content; verbose events are strictly opt-in via {@link #setVerbose(boolean)}.
  */
 public final class Diag {
 
     public static final int MAX_ENTRIES = 200;
+    private static final int MAX_TAG_CHARS = 40;
+    private static final int MAX_MESSAGE_CHARS = 180;
     private static final int MAX_ERROR_DETAIL_CHARS = 140;
 
     private static final Object LOCK = new Object();
@@ -23,6 +26,7 @@ public final class Diag {
 
     private static int head = 0;
     private static int count = 0;
+    private static int dropped = 0;
     private static volatile boolean verboseEnabled = false;
 
     private Diag() {
@@ -52,8 +56,8 @@ public final class Diag {
     }
 
     private static void append(String level, String tag, String message, Throwable t) {
-        String safeTag = (tag != null && !tag.isEmpty()) ? tag : "App";
-        String safeMsg = (message != null) ? message : "";
+        String safeTag = sanitize(tag, "App", MAX_TAG_CHARS);
+        String safeMsg = sanitize(message, "", MAX_MESSAGE_CHARS);
         StringBuilder sb = new StringBuilder(96);
         synchronized (LOCK) {
             sb.append(TIME_FMT.format(new Date()))
@@ -64,12 +68,13 @@ public final class Diag {
                     .append(": ")
                     .append(safeMsg);
             if (t != null) {
-                sb.append(" [").append(t.getClass().getSimpleName());
-                String detail = t.getMessage();
-                if (detail != null && !detail.isEmpty()) {
-                    if (detail.length() > MAX_ERROR_DETAIL_CHARS) {
-                        detail = detail.substring(0, MAX_ERROR_DETAIL_CHARS) + "...";
-                    }
+                String errType = t.getClass().getSimpleName();
+                if (errType.isEmpty()) {
+                    errType = t.getClass().getName();
+                }
+                sb.append(" [").append(errType);
+                String detail = sanitize(t.getMessage(), "", MAX_ERROR_DETAIL_CHARS);
+                if (!detail.isEmpty()) {
                     sb.append(": ").append(detail);
                 }
                 sb.append(']');
@@ -78,13 +83,42 @@ public final class Diag {
             head = (head + 1) % MAX_ENTRIES;
             if (count < MAX_ENTRIES) {
                 count++;
+            } else {
+                dropped++;
             }
         }
+    }
+
+    private static String sanitize(String raw, String fallback, int maxLen) {
+        if (raw == null || raw.isEmpty()) {
+            return fallback;
+        }
+        int limit = Math.min(raw.length(), maxLen);
+        StringBuilder sb = new StringBuilder(limit + 3);
+        for (int i = 0; i < limit; i++) {
+            char c = raw.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\t') {
+                sb.append(' ');
+            } else if (c >= 0x20 && c != 0x7F) {
+                sb.append(c);
+            }
+        }
+        if (raw.length() > maxLen) {
+            sb.append("...");
+        }
+        String result = sb.toString().trim();
+        return result.isEmpty() ? fallback : result;
     }
 
     public static int size() {
         synchronized (LOCK) {
             return count;
+        }
+    }
+
+    public static int getDroppedCount() {
+        synchronized (LOCK) {
+            return dropped;
         }
     }
 
@@ -95,6 +129,7 @@ public final class Diag {
             }
             head = 0;
             count = 0;
+            dropped = 0;
         }
     }
 
@@ -110,6 +145,9 @@ public final class Diag {
             int take = Math.min(count, maxLines);
             int start = (head - take + MAX_ENTRIES) % MAX_ENTRIES;
             StringBuilder sb = new StringBuilder(take * 64);
+            if (dropped > 0 && take == count) {
+                sb.append("... (").append(dropped).append(" older event(s) evicted)\n");
+            }
             for (int i = 0; i < take; i++) {
                 if (i > 0) {
                     sb.append('\n');
