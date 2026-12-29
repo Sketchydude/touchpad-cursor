@@ -12,11 +12,12 @@ echo "=== 1. Install APK ==="
 adb install -r -g dist/touchpad-cursor-latest.apk
 adb logcat -c
 
-echo "=== 2. Enable TouchpadAccessibilityService ==="
+echo "=== 2. Allow restricted settings (Android 13+) and enable TouchpadAccessibilityService ==="
+adb shell appops set com.touchpadcursor ACCESS_RESTRICTED_SETTINGS allow
 SVC="com.touchpadcursor/com.touchpadcursor.TouchpadAccessibilityService"
 adb shell settings put secure enabled_accessibility_services "${SVC}"
 adb shell settings put secure accessibility_enabled 1
-sleep 3
+sleep 4
 
 echo "=== 3. Launch SettingsActivity and verify Accessibility active in UI ==="
 adb shell am start -W -n com.touchpadcursor/.SettingsActivity
