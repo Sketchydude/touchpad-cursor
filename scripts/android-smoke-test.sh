@@ -22,7 +22,7 @@ adb shell settings put secure accessibility_enabled 1
 
 BOUND_OK=0
 for i in $(seq 1 10); do
-    if adb shell dumpsys accessibility | grep -q "com.touchpadcursor/.TouchpadAccessibilityService"; then
+    if adb shell dumpsys accessibility | grep -q "Bound services:.*label=Touchpad Cursor"; then
         BOUND_OK=1
         break
     fi
@@ -59,8 +59,15 @@ done
 echo "OK: SettingsActivity inflated all expected cards and controls cleanly."
 
 # Wait for AccessibilityManagerService to re-bind after uiautomator releases UiAutomation
-sleep 3
-if ! adb shell dumpsys accessibility | grep -q "com.touchpadcursor/.TouchpadAccessibilityService"; then
+REBOUND_OK=0
+for i in $(seq 1 10); do
+    if adb shell dumpsys accessibility | grep -q "Bound services:.*label=Touchpad Cursor"; then
+        REBOUND_OK=1
+        break
+    fi
+    sleep 1
+done
+if [[ "${REBOUND_OK}" -ne 1 ]]; then
     echo "ERROR: TouchpadAccessibilityService did not re-bind after uiautomator!" >&2
     exit 1
 fi
