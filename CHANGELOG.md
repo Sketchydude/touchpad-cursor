@@ -2,7 +2,7 @@
 
 All notable changes to **Touchpad Cursor** are documented in this file.
 
-## [Unreleased]
+## [3.7.2] - Build 14
 
 ### Added
 - **Android 14 Emulator Smoke Test workflow (`.github/workflows/android-smoke.yml` + `scripts/android-smoke-test.sh`)**: automated `workflow_dispatch` + weekly emulator smoke pipeline that builds the APK, installs via `adb install -r -g`, grants `ACCESS_RESTRICTED_SETTINGS`, enables `TouchpadAccessibilityService` and verifies service bind via `dumpsys accessibility`, launches `SettingsActivity` and verifies expected inflated view IDs via `uiautomator dump`, starts `MouseBridgeDaemon V5`, verifies `Startup inject probe: OK`, token broadcast (`result=-1`), an `ESTABLISHED` mutual-HMAC TCP session on `127.0.0.1:41973` via `/proc/net/tcp`, and `CHAL` + `ERR_AUTH` rejection on an unauthenticated probe, and asserts zero crashes in `logcat` — keeping zero app dependencies.
